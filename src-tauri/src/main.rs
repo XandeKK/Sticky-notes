@@ -232,6 +232,11 @@ fn get_sidebar_visibility() -> String {
 }
 
 #[tauri::command]
+fn get_sidebar_state(state: State<'_, AppState>) -> serde_json::Value {
+    windows::get_sidebar_state_json(&state.db)
+}
+
+#[tauri::command]
 fn set_sidebar_expanded(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -451,6 +456,7 @@ fn main() {
             hide_sidebar_window,
             toggle_sidebar_window,
             get_sidebar_visibility,
+            get_sidebar_state,
             set_sidebar_expanded,
             reposition_sidebar_window,
             get_available_monitors,

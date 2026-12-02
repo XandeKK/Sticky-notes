@@ -143,7 +143,7 @@ where
 {
     #[allow(unused_imports)]
     use gdk::prelude::*;
-    use gtk::prelude::{WidgetExt, WidgetExtManual};
+    use gtk::prelude::{GtkWindowExt, WidgetExt, WidgetExtManual};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tauri::Emitter;
@@ -162,36 +162,75 @@ where
                 );
 
                 let win_enter = win_for_main.clone();
-                gtk_win.connect_enter_notify_event(move |_w, ev| {
-                    // Symmetric filtering with leave-notify: only normal crossing events
-                    // outside child transitions emit enter so grab/ungrab/state changes never
-                    // leave `pointerInside` stuck true and break auto-hide.
-                    if ev.detail() != gdk::NotifyType::Inferior
-                        && ev.mode() == gdk::CrossingMode::Normal
+                gtk_win.connect_enter_notify_event(move |w, ev| {
+                    let (x, y) = ev.position();
+                    let (native_w, native_h) = w.size();
+                    let detail = ev.detail();
+                    let mode = ev.mode();
+
+                    // Symmetric filtering with leave-notify: only top-level boundary crossings
+                    // (non-Inferior) for Normal or Ungrab transitions update hover state.
+                    if detail != gdk::NotifyType::Inferior
+                        && matches!(mode, gdk::CrossingMode::Normal | gdk::CrossingMode::Ungrab)
                     {
                         eprintln!(
-                            "[sidebar-hover] Native GTK enter-notify (mode={:?}, detail={:?})",
-                            ev.mode(),
-                            ev.detail()
+                            "[sidebar-hover] Native GTK enter-notify ACCEPTED | coords=({:.1},{:.1}) native={}x{} mode={:?} detail={:?}",
+                            x, y, native_w, native_h, mode, detail
                         );
-                        let _ = win_enter.emit("sidebar-native-pointer", "enter");
+                        let _ = win_enter.emit(
+                            "sidebar-native-pointer",
+                            serde_json::json!({
+                                "kind": "enter",
+                                "x": x.round(),
+                                "y": y.round(),
+                                "mode": format!("{:?}", mode),
+                                "detail": format!("{:?}", detail),
+                                "nativeWidth": native_w,
+                                "nativeHeight": native_h
+                            }),
+                        );
+                    } else {
+                        eprintln!(
+                            "[sidebar-hover] Native GTK enter-notify IGNORED | coords=({:.1},{:.1}) native={}x{} mode={:?} detail={:?}",
+                            x, y, native_w, native_h, mode, detail
+                        );
                     }
                     gtk::glib::Propagation::Proceed
                 });
 
                 let win_leave = win_for_main.clone();
-                gtk_win.connect_leave_notify_event(move |_w, ev| {
+                gtk_win.connect_leave_notify_event(move |w, ev| {
+                    let (x, y) = ev.position();
+                    let (native_w, native_h) = w.size();
+                    let detail = ev.detail();
+                    let mode = ev.mode();
+
                     // Ignore Inferior transitions (moving into the WebView child widget) and
-                    // grab crossings so moving between rail and panel never flickers.
-                    if ev.detail() != gdk::NotifyType::Inferior
-                        && ev.mode() == gdk::CrossingMode::Normal
+                    // Grab crossings so moving between rail and panel never flickers.
+                    if detail != gdk::NotifyType::Inferior
+                        && matches!(mode, gdk::CrossingMode::Normal | gdk::CrossingMode::Ungrab)
                     {
                         eprintln!(
-                            "[sidebar-hover] Native GTK leave-notify (mode={:?}, detail={:?})",
-                            ev.mode(),
-                            ev.detail()
+                            "[sidebar-hover] Native GTK leave-notify ACCEPTED | coords=({:.1},{:.1}) native={}x{} mode={:?} detail={:?}",
+                            x, y, native_w, native_h, mode, detail
                         );
-                        let _ = win_leave.emit("sidebar-native-pointer", "leave");
+                        let _ = win_leave.emit(
+                            "sidebar-native-pointer",
+                            serde_json::json!({
+                                "kind": "leave",
+                                "x": x.round(),
+                                "y": y.round(),
+                                "mode": format!("{:?}", mode),
+                                "detail": format!("{:?}", detail),
+                                "nativeWidth": native_w,
+                                "nativeHeight": native_h
+                            }),
+                        );
+                    } else {
+                        eprintln!(
+                            "[sidebar-hover] Native GTK leave-notify IGNORED | coords=({:.1},{:.1}) native={}x{} mode={:?} detail={:?}",
+                            x, y, native_w, native_h, mode, detail
+                        );
                     }
                     gtk::glib::Propagation::Proceed
                 });
@@ -489,6 +528,7 @@ pub fn resize_and_position_sidebar_native(
                 gtk_win.queue_resize();
             }
             let gtk_after = Some(gtk_win.size());
+            let gtk_alloc = gtk_win.allocation();
 
             // Re-send native Wayland/X11 edge position once the resized buffer is allocated so
             // KWin always locks the collapsed/expanded surface flush to the configured edge.
@@ -506,8 +546,10 @@ pub fn resize_and_position_sidebar_native(
                 .or_else(|| tauri_after.map(|(w, _)| w))
                 .unwrap_or(target_w_i32);
 
+            crate::windows::record_sidebar_native_width(actual_after_w);
+
             eprintln!(
-                "[sidebar-resize] seq={} COMPLETE ({}) | state={} | before={}px target={}px after={}px (gtk={:?}, tauriLogical={:?}, matched={}) | pos=({},{}) result={:?}",
+                "[sidebar-resize] seq={} COMPLETE ({}) | state={} | before={}px target={}px after={}px (gtk={:?}, gtkAlloc={}x{}, tauriLogical={:?}, matched={}) | pos=({},{}) result={:?}",
                 seq,
                 reason_idle,
                 state_label,
@@ -515,6 +557,8 @@ pub fn resize_and_position_sidebar_native(
                 target_w_i32,
                 actual_after_w,
                 gtk_after,
+                gtk_alloc.width(),
+                gtk_alloc.height(),
                 tauri_after,
                 (actual_after_w - target_w_i32).abs() <= 1,
                 target_x,
@@ -525,8 +569,10 @@ pub fn resize_and_position_sidebar_native(
             let _ = win_idle.emit(
                 "sidebar-geometry-synced",
                 serde_json::json!({
+                    "visibility": state_label,
                     "expanded": expanded,
                     "actualWidth": actual_after_w,
+                    "allocWidth": gtk_alloc.width(),
                     "targetWidth": target_w_i32,
                     "targetHeight": target_h_i32,
                     "targetX": target_x,
@@ -590,6 +636,7 @@ pub fn resize_and_position_sidebar_native(
     if show_window {
         let _ = window.show();
     }
+    crate::windows::record_sidebar_native_width(target_w.round() as i32);
     let _ = position_sidebar_window(window, target_x, target_y);
 }
 

@@ -54,6 +54,8 @@ struct SidebarRuntimeState {
     /// True when the user explicitly hid the sidebar via the Toggle button or window close,
     /// preventing unrelated preference updates from unexpectedly popping the sidebar back up.
     manually_hidden: bool,
+    /// Last confirmed native GTK/window width (logical px) reported after resize completion.
+    last_native_width: i32,
 }
 
 static SIDEBAR_STATE: OnceLock<Mutex<SidebarRuntimeState>> = OnceLock::new();
@@ -67,6 +69,7 @@ fn sidebar_state_mutex() -> &'static Mutex<SidebarRuntimeState> {
         Mutex::new(SidebarRuntimeState {
             visibility: SidebarVisibility::Hidden,
             manually_hidden: false,
+            last_native_width: 0,
         })
     })
 }
@@ -78,6 +81,33 @@ pub fn get_sidebar_visibility() -> SidebarVisibility {
         .unwrap_or(SidebarVisibility::Hidden)
 }
 
+pub fn record_sidebar_native_width(width: i32) {
+    if let Ok(mut guard) = sidebar_state_mutex().lock() {
+        guard.last_native_width = width;
+    }
+}
+
+pub fn get_sidebar_state_json(db: &Arc<Mutex<Database>>) -> serde_json::Value {
+    let rt = get_sidebar_runtime_state();
+    let seq = SIDEBAR_RESIZE_SEQ.load(Ordering::SeqCst);
+    let prefs = db
+        .lock()
+        .ok()
+        .and_then(|g| g.get_preferences().ok())
+        .unwrap_or_default();
+    let target_width = effective_sidebar_width(&prefs, rt.visibility.is_expanded()).round() as i32;
+    serde_json::json!({
+        "visibility": rt.visibility.as_str(),
+        "expanded": rt.visibility.is_expanded(),
+        "visible": rt.visibility.is_visible(),
+        "pinned": prefs.sidebar_pinned,
+        "autoHide": prefs.sidebar_auto_hide,
+        "nativeWidth": rt.last_native_width,
+        "targetWidth": target_width,
+        "seq": seq
+    })
+}
+
 fn get_sidebar_runtime_state() -> SidebarRuntimeState {
     sidebar_state_mutex()
         .lock()
@@ -85,6 +115,7 @@ fn get_sidebar_runtime_state() -> SidebarRuntimeState {
         .unwrap_or(SidebarRuntimeState {
             visibility: SidebarVisibility::Hidden,
             manually_hidden: false,
+            last_native_width: 0,
         })
 }
 
@@ -109,6 +140,7 @@ fn emit_sidebar_state_changed(
     pinned: bool,
     seq: u64,
 ) {
+    let native_width = get_sidebar_runtime_state().last_native_width;
     let _ = app.emit(
         "sidebar-state-changed",
         serde_json::json!({
@@ -116,6 +148,7 @@ fn emit_sidebar_state_changed(
             "expanded": visibility.is_expanded(),
             "visible": visibility.is_visible(),
             "pinned": pinned,
+            "nativeWidth": native_width,
             "seq": seq
         }),
     );

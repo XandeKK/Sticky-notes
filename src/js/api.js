@@ -411,6 +411,20 @@ export const api = {
     return 'collapsed';
   },
 
+  async getSidebarState() {
+    if (isNativeTauri()) return invoke('get_sidebar_state');
+    return {
+      visibility: 'collapsed',
+      expanded: false,
+      visible: true,
+      pinned: false,
+      autoHide: true,
+      nativeWidth: 44,
+      targetWidth: 44,
+      seq: 0,
+    };
+  },
+
   async setSidebarExpanded(expanded) {
     if (isNativeTauri()) return invoke('set_sidebar_expanded', { expanded });
   },
