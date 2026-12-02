@@ -18,11 +18,29 @@ fn default_global_shortcut() -> String {
 fn default_sidebar_position() -> String {
     "right".to_string()
 }
+fn default_sidebar_horizontal_align() -> String {
+    "edge".to_string()
+}
+fn default_sidebar_vertical_align() -> String {
+    "center".to_string()
+}
+fn default_sidebar_monitor() -> String {
+    "primary".to_string()
+}
 fn default_sidebar_width() -> i32 {
     280
 }
+fn default_sidebar_collapsed_width() -> i32 {
+    44
+}
 fn default_sidebar_vertical_offset() -> i32 {
     0
+}
+fn default_sidebar_edge_offset() -> i32 {
+    0
+}
+fn default_sidebar_auto_hide_delay_ms() -> u64 {
+    450
 }
 fn default_sidebar_opacity() -> f64 {
     0.94
@@ -94,17 +112,29 @@ pub struct AppPreferences {
     #[serde(default = "default_global_shortcut")]
     pub global_shortcut: String,
 
-    // Desktop Edge Sidebar preferences
+    // Desktop Edge Sidebar preferences (all persisted in SQLite `preferences` table)
     #[serde(default = "default_true")]
     pub sidebar_enabled: bool,
     #[serde(default = "default_sidebar_position")]
     pub sidebar_position: String, // "right" | "left"
+    #[serde(default = "default_sidebar_horizontal_align")]
+    pub sidebar_horizontal_align: String, // "edge" | "floating"
+    #[serde(default = "default_sidebar_vertical_align")]
+    pub sidebar_vertical_align: String, // "top" | "center" | "bottom"
+    #[serde(default = "default_sidebar_monitor")]
+    pub sidebar_monitor: String, // "primary" | monitor name
     #[serde(default = "default_sidebar_width")]
-    pub sidebar_width: i32, // 220..380 px when expanded
+    pub sidebar_width: i32, // 220..400 px when expanded
+    #[serde(default = "default_sidebar_collapsed_width")]
+    pub sidebar_collapsed_width: i32, // 14..64 px when collapsed (always keeps activation strip visible)
     #[serde(default = "default_sidebar_vertical_offset")]
-    pub sidebar_vertical_offset: i32, // px offset from vertical center (-300..300)
+    pub sidebar_vertical_offset: i32, // px offset (-300..300)
+    #[serde(default = "default_sidebar_edge_offset")]
+    pub sidebar_edge_offset: i32, // px distance from selected screen edge (0..64)
     #[serde(default = "default_true")]
     pub sidebar_auto_hide: bool,
+    #[serde(default = "default_sidebar_auto_hide_delay_ms")]
+    pub sidebar_auto_hide_delay_ms: u64, // 150..2000 ms delay before collapsing
     #[serde(default = "default_true")]
     pub sidebar_expand_on_hover: bool,
     #[serde(default = "default_false")]
@@ -126,9 +156,15 @@ impl Default for AppPreferences {
             global_shortcut: default_global_shortcut(),
             sidebar_enabled: true,
             sidebar_position: default_sidebar_position(),
+            sidebar_horizontal_align: default_sidebar_horizontal_align(),
+            sidebar_vertical_align: default_sidebar_vertical_align(),
+            sidebar_monitor: default_sidebar_monitor(),
             sidebar_width: default_sidebar_width(),
+            sidebar_collapsed_width: default_sidebar_collapsed_width(),
             sidebar_vertical_offset: default_sidebar_vertical_offset(),
+            sidebar_edge_offset: default_sidebar_edge_offset(),
             sidebar_auto_hide: true,
+            sidebar_auto_hide_delay_ms: default_sidebar_auto_hide_delay_ms(),
             sidebar_expand_on_hover: true,
             sidebar_pinned: false,
             sidebar_opacity: default_sidebar_opacity(),
@@ -200,9 +236,28 @@ pub struct UpdateTaskInput {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub name: String,
+    pub index: usize,
+    pub is_primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub logical_x: i32,
+    pub logical_y: i32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SystemInfo {
     pub display_server: String,
     pub desktop_env: String,
     pub db_path: String,
     pub alt_tab_behavior: String,
+    pub sidebar_position_status: String,
+    pub monitors: Vec<MonitorInfo>,
 }

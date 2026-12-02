@@ -1,8 +1,13 @@
 /* Native Desktop Notes Manager Window (index.html) */
 
+html {
+  height: 100%;
+  overflow: hidden;
+}
+
 body.manager-body {
   background: var(--bg-window);
-  height: 100vh;
+  height: 100%;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -115,10 +120,41 @@ body.manager-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.manager-main::-webkit-scrollbar,
+.settings-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.manager-main::-webkit-scrollbar-track,
+.settings-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.manager-main::-webkit-scrollbar-thumb,
+.settings-scroll::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+.manager-main::-webkit-scrollbar-thumb:hover,
+.settings-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+.manager-main.settings-mode {
+  padding: 0;
+  overflow: hidden;
+  gap: 0;
 }
 
 /* Progress Summary Strip (Daily / Weekly / Monthly) */
@@ -391,8 +427,83 @@ body.manager-body {
   color: var(--text-primary);
 }
 
-/* Settings Panel */
+/* Settings Panel — Fixed Header + Scrollable Body + Fixed Footer */
+.settings-layout {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.settings-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 16px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.settings-header-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.settings-header-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.settings-footer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-hairline);
+}
+
+.settings-footer-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.settings-section-title {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin: 2px 2px -8px;
+}
+
 .settings-group {
+  flex-shrink: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
   border-radius: 10px;
@@ -403,13 +514,45 @@ body.manager-body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 11px 14px;
   border-bottom: 1px solid var(--border-hairline);
 }
 
 .settings-row:last-child {
   border-bottom: none;
+}
+
+.settings-row-text {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.settings-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.settings-select {
+  max-width: 210px;
+}
+
+.settings-range {
+  width: 104px;
+  max-width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.settings-range-val {
+  font-size: 11.5px;
+  min-width: 46px;
+  text-align: right;
+  color: var(--text-secondary);
 }
 
 .settings-label {
@@ -421,16 +564,40 @@ body.manager-body {
   font-size: 11.5px;
   color: var(--text-muted);
   margin-top: 2px;
+  line-height: 1.4;
 }
 
 .system-meta {
+  flex-shrink: 0;
   font-size: 11.5px;
   color: var(--text-muted);
-  padding: 10px 14px;
+  padding: 11px 14px;
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
   border-radius: 10px;
-  line-height: 1.6;
+  line-height: 1.65;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.system-meta-line {
+  word-break: break-word;
+}
+
+@media (max-width: 500px) {
+  .progress-strip {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-row {
+    align-items: flex-start;
+  }
+
+  .settings-control {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 
 /* Modal Dialog */

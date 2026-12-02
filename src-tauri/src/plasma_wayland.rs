@@ -4,6 +4,8 @@
 //! window's real Wayland `wl_surface` with an `org_kde_plasma_surface` object and sends:
 //! - `set_skip_taskbar(1)` (protocol version >= 2)
 //! - `set_skip_switcher(1)` (protocol version >= 5)
+//! - `set_position(x, y)` (protocol version >= 1) for native screen-edge positioning
+//!   of the desktop sidebar on KDE Plasma Wayland without relying on X11 APIs.
 //!
 //! The main manager window (`main`) is never passed into this module so it preserves
 //! standard KDE Plasma taskbar and ALT+TAB switcher behavior.
@@ -39,6 +41,7 @@ mod imp {
     use wayland_protocols_plasma::plasma_shell::client::org_kde_plasma_shell::OrgKdePlasmaShell;
     use wayland_protocols_plasma::plasma_shell::client::org_kde_plasma_surface::OrgKdePlasmaSurface;
 
+    const MIN_VERSION_SET_POSITION: u32 = 1;
     const MIN_VERSION_SKIP_TASKBAR: u32 = 2;
     const MIN_VERSION_SKIP_SWITCHER: u32 = 5;
 
@@ -106,7 +109,8 @@ mod imp {
     }
 
     /// Holds an active `org_kde_plasma_surface` bound to a specific native `wl_surface` pointer.
-    /// Kept alive until the GTK window unmaps or destroys so KWin retains skip_taskbar/skip_switcher.
+    /// Kept alive until the GTK window unmaps or destroys so KWin retains skip_taskbar,
+    /// skip_switcher, and native screen-edge positioning.
     struct BoundPlasmaSurface {
         surface_addr: usize,
         plasma_surface: OrgKdePlasmaSurface,
@@ -119,16 +123,37 @@ mod imp {
         active_surfaces: HashMap<String, BoundPlasmaSurface>,
     }
 
-    enum PlasmaManagerState {
+    enum PlasmaProtocolState {
         Uninitialized,
         Ready(ActivePlasmaContext),
         Unavailable(String),
     }
 
-    static PLASMA_MANAGER: OnceLock<Mutex<PlasmaManagerState>> = OnceLock::new();
+    struct PlasmaManager {
+        protocol: PlasmaProtocolState,
+        /// Target logical `(x, y)` coordinates requested per window label.
+        /// Applied immediately when `org_kde_plasma_surface` is bound, and automatically
+        /// re-applied if GTK3 recreates the `wl_surface` across hide/show cycles.
+        desired_positions: HashMap<String, (i32, i32)>,
+        last_position_status: String,
+    }
 
-    fn manager() -> &'static Mutex<PlasmaManagerState> {
-        PLASMA_MANAGER.get_or_init(|| Mutex::new(PlasmaManagerState::Uninitialized))
+    impl PlasmaManager {
+        fn new() -> Self {
+            Self {
+                protocol: PlasmaProtocolState::Uninitialized,
+                desired_positions: HashMap::new(),
+                last_position_status:
+                    "Wayland: awaiting sidebar surface mapping for org_kde_plasma_surface positioning."
+                        .to_string(),
+            }
+        }
+    }
+
+    static PLASMA_MANAGER: OnceLock<Mutex<PlasmaManager>> = OnceLock::new();
+
+    fn manager() -> &'static Mutex<PlasmaManager> {
+        PLASMA_MANAGER.get_or_init(|| Mutex::new(PlasmaManager::new()))
     }
 
     /// Extracts the native Wayland `wl_display` and `wl_surface` pointers from a Tauri window
@@ -207,8 +232,8 @@ mod imp {
 
     /// Initializes the singleton guest `wayland-client` connection on GTK's `wl_display`
     /// using an isolated private `EventQueue` so GTK's default Wayland queue is never disturbed.
-    fn ensure_initialized(guard: &mut PlasmaManagerState, display_ptr: *mut c_void) {
-        if !matches!(guard, PlasmaManagerState::Uninitialized) {
+    fn ensure_initialized(protocol: &mut PlasmaProtocolState, display_ptr: *mut c_void) {
+        if !matches!(protocol, PlasmaProtocolState::Uninitialized) {
             return;
         }
 
@@ -234,7 +259,7 @@ mod imp {
                 err
             );
             eprintln!("[plasma-wayland] ERROR: {}", reason);
-            *guard = PlasmaManagerState::Unavailable(reason);
+            *protocol = PlasmaProtocolState::Unavailable(reason);
             return;
         }
 
@@ -245,15 +270,17 @@ mod imp {
         ) {
             (Some(_), Some(advertised), Some(negotiated)) => {
                 eprintln!(
-                    "[plasma-wayland] org_kde_plasma_shell protocol available: compositor advertised v{}, negotiated v{} (skip_taskbar >= v{}: {}, skip_switcher >= v{}: {}).",
+                    "[plasma-wayland] org_kde_plasma_shell protocol available: compositor advertised v{}, negotiated v{} (set_position >= v{}: {}, skip_taskbar >= v{}: {}, skip_switcher >= v{}: {}).",
                     advertised,
                     negotiated,
+                    MIN_VERSION_SET_POSITION,
+                    negotiated >= MIN_VERSION_SET_POSITION,
                     MIN_VERSION_SKIP_TASKBAR,
                     negotiated >= MIN_VERSION_SKIP_TASKBAR,
                     MIN_VERSION_SKIP_SWITCHER,
                     negotiated >= MIN_VERSION_SKIP_SWITCHER
                 );
-                *guard = PlasmaManagerState::Ready(ActivePlasmaContext {
+                *protocol = PlasmaProtocolState::Ready(ActivePlasmaContext {
                     conn,
                     event_queue,
                     state,
@@ -263,13 +290,14 @@ mod imp {
             _ => {
                 let reason = "org_kde_plasma_shell protocol is not advertised by this Wayland compositor".to_string();
                 eprintln!("[plasma-wayland] {}", reason);
-                *guard = PlasmaManagerState::Unavailable(reason);
+                *protocol = PlasmaProtocolState::Unavailable(reason);
             }
         }
     }
 
     /// Associates a mapped Tauri sticky-note or sidebar window's native Wayland `wl_surface`
-    /// with `org_kde_plasma_surface` and sends `set_skip_taskbar(1)` + `set_skip_switcher(1)`.
+    /// with `org_kde_plasma_surface` and sends `set_skip_taskbar(1)`, `set_skip_switcher(1)`,
+    /// and any pending `set_position(x, y)` coordinates.
     pub fn apply_to_window(window: &WebviewWindow, role: PlasmaWindowRole) {
         let label = window.label().to_string();
 
@@ -290,10 +318,22 @@ mod imp {
             );
             return;
         };
+        let mgr = &mut *guard;
 
-        ensure_initialized(&mut guard, display_ptr);
+        ensure_initialized(&mut mgr.protocol, display_ptr);
 
-        let PlasmaManagerState::Ready(ctx) = &mut *guard else {
+        let desired_pos = mgr.desired_positions.get(&label).copied();
+        let mut applied_pos_msg: Option<String> = None;
+
+        let PlasmaProtocolState::Ready(ctx) = &mut mgr.protocol else {
+            if let PlasmaProtocolState::Unavailable(reason) = &mgr.protocol {
+                if desired_pos.is_some() {
+                    mgr.last_position_status = format!(
+                        "Wayland positioning unsupported by compositor ({})",
+                        reason
+                    );
+                }
+            }
             return;
         };
 
@@ -302,6 +342,37 @@ mod imp {
         let existing_addr = ctx.active_surfaces.get(&label).map(|b| b.surface_addr);
         if let Some(prev_addr) = existing_addr {
             if prev_addr == surface_addr {
+                // Surface is already bound; still apply any pending position update if requested.
+                if let Some((px, py)) = desired_pos {
+                    if let Some(bound) = ctx.active_surfaces.get(&label) {
+                        bound.plasma_surface.set_position(px, py);
+                        match ctx.event_queue.roundtrip(&mut ctx.state) {
+                            Ok(_) => {
+                                eprintln!(
+                                    "[plasma-wayland] Updated org_kde_plasma_surface.set_position({}, {}) for '{}' (wl_surface={:p}).",
+                                    px, py, label, surface_ptr
+                                );
+                                applied_pos_msg = Some(format!(
+                                    "Native KDE Plasma Wayland: org_kde_plasma_surface.set_position({}, {}) acknowledged",
+                                    px, py
+                                ));
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[plasma-wayland] ERROR: set_position({}, {}) roundtrip failed for '{}': {}",
+                                    px, py, label, err
+                                );
+                                applied_pos_msg = Some(format!(
+                                    "Wayland set_position({}, {}) failed: {}",
+                                    px, py, err
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(msg) = applied_pos_msg {
+                    mgr.last_position_status = msg;
+                }
                 return;
             }
             eprintln!(
@@ -325,20 +396,20 @@ mod imp {
         // SAFETY: `surface_ptr` is a live `wl_surface*` owned by GTK3's mapped `GdkWindow`
         // on the same `wl_display` wrapped by `ctx.conn`. `ObjectId::from_ptr` wraps it as
         // an unmanaged foreign reference without touching GTK's proxy listener or user data.
-        let surface_id = match unsafe { ObjectId::from_ptr(WlSurface::interface(), surface_ptr.cast()) }
-        {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!(
-                    "[plasma-wayland] ERROR: Failed to wrap wl_surface={:p} for window '{}' ({}): {}",
-                    surface_ptr,
-                    label,
-                    role.as_str(),
-                    err
-                );
-                return;
-            }
-        };
+        let surface_id =
+            match unsafe { ObjectId::from_ptr(WlSurface::interface(), surface_ptr.cast()) } {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!(
+                        "[plasma-wayland] ERROR: Failed to wrap wl_surface={:p} for window '{}' ({}): {}",
+                        surface_ptr,
+                        label,
+                        role.as_str(),
+                        err
+                    );
+                    return;
+                }
+            };
 
         let wl_surface = match WlSurface::from_id(&ctx.conn, surface_id) {
             Ok(s) => s,
@@ -393,20 +464,47 @@ mod imp {
             );
         }
 
-        // Flush and roundtrip on our isolated private queue so KWin applies both flags immediately
+        // Apply any queued screen-edge position on the same atomic roundtrip
+        if let Some((px, py)) = desired_pos {
+            if negotiated_version >= MIN_VERSION_SET_POSITION {
+                plasma_surface.set_position(px, py);
+                eprintln!(
+                    "[plasma-wayland] Sent org_kde_plasma_surface.set_position({}, {}) for window '{}' ({}, wl_surface={:p}).",
+                    px,
+                    py,
+                    label,
+                    role.as_str(),
+                    surface_ptr
+                );
+            }
+        }
+
+        // Flush and roundtrip on our isolated private queue so KWin applies all flags immediately
         // and any protocol errors are logged explicitly without disturbing GTK's event queue.
         match ctx.event_queue.roundtrip(&mut ctx.state) {
             Ok(_) => {
                 eprintln!(
-                    "[plasma-wayland] Confirmed KWin processed skip_taskbar & skip_switcher requests for window '{}' (wl_surface={:p}).",
+                    "[plasma-wayland] Confirmed KWin processed Plasma surface requests for window '{}' (wl_surface={:p}).",
                     label, surface_ptr
                 );
+                if let Some((px, py)) = desired_pos {
+                    applied_pos_msg = Some(format!(
+                        "Native KDE Plasma Wayland: org_kde_plasma_surface.set_position({}, {}) acknowledged",
+                        px, py
+                    ));
+                }
             }
             Err(err) => {
                 eprintln!(
                     "[plasma-wayland] ERROR: Wayland roundtrip failed after sending Plasma hints for window '{}' (wl_surface={:p}): {}",
                     label, surface_ptr, err
                 );
+                if let Some((px, py)) = desired_pos {
+                    applied_pos_msg = Some(format!(
+                        "Wayland set_position({}, {}) failed: {}",
+                        px, py, err
+                    ));
+                }
             }
         }
 
@@ -417,6 +515,101 @@ mod imp {
                 plasma_surface,
             },
         );
+
+        if let Some(msg) = applied_pos_msg {
+            mgr.last_position_status = msg;
+        }
+    }
+
+    /// Positions a Wayland window natively using `org_kde_plasma_surface.set_position(x, y)`.
+    /// Coordinates are logical desktop coordinates matching KWin's global output layout.
+    /// Never silently fakes success if `org_kde_plasma_shell` is unavailable or fails.
+    pub fn set_window_position(
+        window: &WebviewWindow,
+        role: PlasmaWindowRole,
+        x: i32,
+        y: i32,
+    ) -> Result<String, String> {
+        let label = window.label().to_string();
+        if label == "main" {
+            return Err("Main window positioning is managed by the compositor.".to_string());
+        }
+
+        {
+            let Ok(mut guard) = manager().lock() else {
+                return Err("Failed to lock Plasma Wayland state mutex.".to_string());
+            };
+            let mgr = &mut *guard;
+            mgr.desired_positions.insert(label.clone(), (x, y));
+
+            match &mut mgr.protocol {
+                PlasmaProtocolState::Ready(ctx) => {
+                    if let Some(bound) = ctx.active_surfaces.get(&label) {
+                        let negotiated = ctx.state.negotiated_version.unwrap_or(0);
+                        if negotiated < MIN_VERSION_SET_POSITION {
+                            let err = format!(
+                                "Negotiated org_kde_plasma_shell v{} does not support set_position.",
+                                negotiated
+                            );
+                            eprintln!("[plasma-wayland] ERROR: {}", err);
+                            mgr.last_position_status = err.clone();
+                            return Err(err);
+                        }
+                        let addr = bound.surface_addr;
+                        bound.plasma_surface.set_position(x, y);
+                        return match ctx.event_queue.roundtrip(&mut ctx.state) {
+                            Ok(_) => {
+                                let msg = format!(
+                                    "Native KDE Plasma Wayland: org_kde_plasma_surface.set_position({}, {}) acknowledged",
+                                    x, y
+                                );
+                                eprintln!(
+                                    "[plasma-wayland] {} for '{}' (wl_surface=0x{:x}).",
+                                    msg, label, addr
+                                );
+                                mgr.last_position_status = msg.clone();
+                                Ok(msg)
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "org_kde_plasma_surface.set_position({}, {}) roundtrip error: {}",
+                                    x, y, err
+                                );
+                                eprintln!("[plasma-wayland] ERROR: {} for '{}'.", msg, label);
+                                mgr.last_position_status = msg.clone();
+                                Err(msg)
+                            }
+                        };
+                    }
+                    // Surface not yet in `active_surfaces`: defer to GTK main thread below.
+                }
+                PlasmaProtocolState::Unavailable(reason) => {
+                    let msg = format!(
+                        "Compositor does not expose org_kde_plasma_shell; native Wayland positioning rejected ({})",
+                        reason
+                    );
+                    eprintln!("[plasma-wayland] WARNING: {} for '{}' -> ({}, {}).", msg, label, x, y);
+                    mgr.last_position_status = msg.clone();
+                    return Err(msg);
+                }
+                PlasmaProtocolState::Uninitialized => {
+                    // Defer bind + position to GTK main thread below.
+                }
+            }
+        }
+
+        // Dispatch bind + position on the GTK main thread (never touch GTK handles from worker threads).
+        let win_for_main = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            apply_to_window(&win_for_main, role);
+        });
+
+        let msg = format!(
+            "Queued org_kde_plasma_surface.set_position({}, {}) on GTK main thread for '{}' (applies immediately once wl_surface maps)",
+            x, y, label
+        );
+        eprintln!("[plasma-wayland] {}", msg);
+        Ok(msg)
     }
 
     /// Destroys and releases the `org_kde_plasma_surface` object when a GTK window unmaps or closes
@@ -425,7 +618,7 @@ mod imp {
         let Ok(mut guard) = manager().lock() else {
             return;
         };
-        if let PlasmaManagerState::Ready(ctx) = &mut *guard {
+        if let PlasmaProtocolState::Ready(ctx) = &mut guard.protocol {
             if let Some(bound) = ctx.active_surfaces.remove(window_label) {
                 bound.plasma_surface.destroy();
                 let _ = ctx.conn.flush();
@@ -442,8 +635,8 @@ mod imp {
         let Ok(guard) = manager().lock() else {
             return "Wayland session: unable to read KDE Plasma Shell status.".to_string();
         };
-        match &*guard {
-            PlasmaManagerState::Ready(ctx) => {
+        match &guard.protocol {
+            PlasmaProtocolState::Ready(ctx) => {
                 let v = ctx.state.negotiated_version.unwrap_or(0);
                 let taskbar = if v >= MIN_VERSION_SKIP_TASKBAR {
                     "skip_taskbar"
@@ -463,16 +656,23 @@ mod imp {
                     ctx.active_surfaces.len()
                 )
             }
-            PlasmaManagerState::Unavailable(reason) => {
+            PlasmaProtocolState::Unavailable(reason) => {
                 format!(
                     "Wayland session: {} (sticky notes/sidebar use native Wayland surfaces; KDE Plasma Shell protocol unavailable on this compositor).",
                     reason
                 )
             }
-            PlasmaManagerState::Uninitialized => {
+            PlasmaProtocolState::Uninitialized => {
                 "Wayland session: org_kde_plasma_shell ready (will bind automatically when a sticky note or sidebar maps).".to_string()
             }
         }
+    }
+
+    pub fn last_position_status() -> String {
+        let Ok(guard) = manager().lock() else {
+            return "Wayland: unable to read positioning status.".to_string();
+        };
+        guard.last_position_status.clone()
     }
 }
 
@@ -483,11 +683,27 @@ mod imp {
 
     pub fn apply_to_window(_window: &WebviewWindow, _role: PlasmaWindowRole) {}
 
+    pub fn set_window_position(
+        _window: &WebviewWindow,
+        _role: PlasmaWindowRole,
+        _x: i32,
+        _y: i32,
+    ) -> Result<String, String> {
+        Err("Wayland positioning is Linux-only.".to_string())
+    }
+
     pub fn release_window_surface(_window_label: &str) {}
 
     pub fn status_summary() -> String {
         "Non-Linux platform".to_string()
     }
+
+    pub fn last_position_status() -> String {
+        "Non-Linux platform".to_string()
+    }
 }
 
-pub use imp::{apply_to_window, release_window_surface, status_summary};
+pub use imp::{
+    apply_to_window, last_position_status, release_window_surface, set_window_position,
+    status_summary,
+};

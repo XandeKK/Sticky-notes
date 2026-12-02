@@ -1,6 +1,17 @@
 use crate::plasma_wayland::{self, PlasmaWindowRole};
 use std::env;
-use tauri::WebviewWindow;
+use std::sync::{Mutex, OnceLock};
+use tauri::{LogicalPosition, Position, WebviewWindow};
+
+static LAST_X11_POSITION_STATUS: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn set_x11_position_status(msg: String) {
+    let lock = LAST_X11_POSITION_STATUS
+        .get_or_init(|| Mutex::new("X11: awaiting sidebar positioning.".to_string()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = msg;
+    }
+}
 
 /// Detects whether the current Linux graphical session is running under Wayland.
 pub fn is_wayland_session() -> bool {
@@ -27,13 +38,13 @@ pub fn log_session_environment() {
 
     if is_wayland_session() {
         eprintln!(
-            "[plasma-wayland] Detected Linux Wayland session (desktop='{}', WAYLAND_DISPLAY='{}'). Sticky notes and sidebar will use native org_kde_plasma_shell (set_skip_taskbar + set_skip_switcher); main window retains normal taskbar & ALT+TAB behavior.",
+            "[plasma-wayland] Detected Linux Wayland session (desktop='{}', WAYLAND_DISPLAY='{}'). Sticky notes and sidebar use native org_kde_plasma_shell (set_skip_taskbar + set_skip_switcher + sidebar set_position); main window retains normal taskbar & ALT+TAB behavior.",
             desktop,
             env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "unset".to_string())
         );
     } else {
         eprintln!(
-            "[linux-wm] Detected Linux X11 session (desktop='{}', DISPLAY='{}'). Sticky notes and sidebar will use X11 EWMH UTILITY/DOCK + SKIP_TASKBAR + SKIP_PAGER hints; main window retains normal taskbar & ALT+TAB behavior.",
+            "[linux-wm] Detected Linux X11 session (desktop='{}', DISPLAY='{}'). Sticky notes and sidebar use X11 EWMH UTILITY/DOCK + SKIP_TASKBAR + SKIP_PAGER hints; main window retains normal taskbar & ALT+TAB behavior.",
             desktop,
             env::var("DISPLAY").unwrap_or_else(|_| "unset".to_string())
         );
@@ -58,7 +69,6 @@ fn is_wayland_window(window: &WebviewWindow) -> bool {
 fn register_wayland_lifecycle_hooks(window: &WebviewWindow, role: PlasmaWindowRole) {
     use gtk::prelude::{GtkWindowExt, WidgetExt};
     use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
 
     static HOOKED_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -126,6 +136,139 @@ fn register_wayland_lifecycle_hooks(window: &WebviewWindow, role: PlasmaWindowRo
             plasma_wayland::apply_to_window(&win_for_main, role);
         }
     });
+}
+
+/// Installs native GTK3 pointer crossing listeners on the sidebar window (so fast pointer exits
+/// off the Wayland surface are never missed by WebKitGTK) and screen resolution/monitor change
+/// listeners on `gdk::Screen` so the sidebar automatically recalculates its edge position.
+#[cfg(target_os = "linux")]
+pub fn install_sidebar_native_hooks<F>(window: &WebviewWindow, on_screen_change: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    #[allow(unused_imports)]
+    use gdk::prelude::*;
+    use gtk::prelude::WidgetExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tauri::Emitter;
+
+    static SIDEBAR_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static SCREEN_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    let win_for_main = window.clone();
+    let on_screen_change = Arc::new(on_screen_change);
+
+    let _ = window.run_on_main_thread(move || {
+        if let Ok(gtk_win) = win_for_main.gtk_window() {
+            if !SIDEBAR_HOOKS_INSTALLED.swap(true, Ordering::SeqCst) {
+                gtk_win.add_events(
+                    gdk::EventMask::ENTER_NOTIFY_MASK | gdk::EventMask::LEAVE_NOTIFY_MASK,
+                );
+
+                let win_enter = win_for_main.clone();
+                gtk_win.connect_enter_notify_event(move |_w, ev| {
+                    if ev.detail() != gdk::NotifyType::Inferior {
+                        eprintln!(
+                            "[sidebar-hover] Native GTK enter-notify (mode={:?}, detail={:?})",
+                            ev.mode(),
+                            ev.detail()
+                        );
+                        let _ = win_enter.emit("sidebar-native-pointer", "enter");
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+
+                let win_leave = win_for_main.clone();
+                gtk_win.connect_leave_notify_event(move |_w, ev| {
+                    // Ignore Inferior transitions (moving into the WebView child widget) and
+                    // grab crossings so moving between rail and panel never flickers.
+                    if ev.detail() != gdk::NotifyType::Inferior
+                        && ev.mode() == gdk::CrossingMode::Normal
+                    {
+                        eprintln!(
+                            "[sidebar-hover] Native GTK leave-notify (mode={:?}, detail={:?})",
+                            ev.mode(),
+                            ev.detail()
+                        );
+                        let _ = win_leave.emit("sidebar-native-pointer", "leave");
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+
+                gtk_win.connect_destroy(|_| {
+                    SIDEBAR_HOOKS_INSTALLED.store(false, Ordering::SeqCst);
+                });
+            }
+        }
+
+        if !SCREEN_HOOKS_INSTALLED.swap(true, Ordering::SeqCst) {
+            if let Some(screen) = gdk::Screen::default() {
+                let cb_monitors = Arc::clone(&on_screen_change);
+                screen.connect_monitors_changed(move |_| {
+                    eprintln!(
+                        "[sidebar-pos] GDK screen 'monitors-changed' signal received; recalculating sidebar bounds..."
+                    );
+                    cb_monitors();
+                });
+
+                let cb_size = Arc::clone(&on_screen_change);
+                screen.connect_size_changed(move |_| {
+                    eprintln!(
+                        "[sidebar-pos] GDK screen 'size-changed' signal received; recalculating sidebar bounds..."
+                    );
+                    cb_size();
+                });
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_sidebar_native_hooks<F>(_window: &WebviewWindow, _on_screen_change: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+}
+
+/// Positions the native sidebar window at exact logical desktop coordinates `(x, y)`:
+/// - **Wayland**: Uses KDE Plasma's `org_kde_plasma_surface.set_position(x, y)`. Never calls
+///   X11-only positioning APIs and never silently reports success if unsupported.
+/// - **X11**: Uses `window.set_position(LogicalPosition)` and reports the real result.
+#[cfg(target_os = "linux")]
+pub fn position_sidebar_window(window: &WebviewWindow, x: i32, y: i32) -> Result<String, String> {
+    if is_wayland_window(window) {
+        return plasma_wayland::set_window_position(window, PlasmaWindowRole::Sidebar, x, y);
+    }
+
+    match window.set_position(Position::Logical(LogicalPosition::new(x as f64, y as f64))) {
+        Ok(()) => {
+            let actual = window
+                .outer_position()
+                .ok()
+                .map(|p| format!("({}, {}) physical", p.x, p.y))
+                .unwrap_or_else(|| "unknown".to_string());
+            let msg = format!(
+                "X11 native set_position({}, {}) logical succeeded (reported outer_position: {})",
+                x, y, actual
+            );
+            set_x11_position_status(msg.clone());
+            Ok(msg)
+        }
+        Err(err) => {
+            let msg = format!("X11 native set_position({}, {}) failed: {}", x, y, err);
+            set_x11_position_status(msg.clone());
+            Err(msg)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn position_sidebar_window(window: &WebviewWindow, x: i32, y: i32) -> Result<String, String> {
+    window
+        .set_position(Position::Logical(LogicalPosition::new(x as f64, y as f64)))
+        .map(|_| format!("Native set_position({}, {}) succeeded", x, y))
+        .map_err(|e| format!("Native set_position({}, {}) failed: {}", x, y, e))
 }
 
 /// Configures native Linux window behavior for an individual Sticky Note (`sticky-*`):
@@ -237,5 +380,17 @@ pub fn describe_alt_tab_behavior() -> String {
         "Active (X11 EWMH: UTILITY/DOCK + SKIP_TASKBAR + SKIP_PAGER)".to_string()
     } else {
         plasma_wayland::status_summary()
+    }
+}
+
+/// Returns an honest runtime diagnostic description of native sidebar positioning status.
+pub fn describe_sidebar_position_status() -> String {
+    if is_wayland_session() {
+        plasma_wayland::last_position_status()
+    } else {
+        LAST_X11_POSITION_STATUS
+            .get()
+            .and_then(|m| m.lock().ok().map(|g| g.clone()))
+            .unwrap_or_else(|| "X11: native set_position active.".to_string())
     }
 }

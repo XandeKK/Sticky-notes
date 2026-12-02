@@ -10,16 +10,17 @@ body.sidebar-body {
 }
 
 .sidebar-shell {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
   background: rgba(255, 255, 255, 0.94);
-  border: 1px solid rgba(15, 23, 42, 0.13);
+  border: 1px solid rgba(15, 23, 42, 0.14);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   overflow: hidden;
-  transition: opacity 150ms ease, background-color 150ms ease;
+  transition: opacity 160ms ease, background-color 160ms ease, border-radius 160ms ease;
 }
 
 :root[data-theme="dark"] .sidebar-shell {
@@ -28,42 +29,93 @@ body.sidebar-body {
 }
 
 /* Flush to right screen edge (rounded inward corners on the left) */
-.sidebar-shell[data-side="right"] {
+.sidebar-shell[data-side="right"][data-align="edge"] {
   border-radius: 12px 0 0 12px;
   border-right: none;
 }
 
 /* Flush to left screen edge (rounded inward corners on the right) */
-.sidebar-shell[data-side="left"] {
+.sidebar-shell[data-side="left"][data-align="edge"] {
   border-radius: 0 12px 12px 0;
   border-left: none;
 }
 
-/* Collapsed vs Expanded view switching */
+/* Floating / inset dock style (all corners softly rounded) */
+.sidebar-shell[data-align="floating"] {
+  border-radius: 12px;
+}
+
+/* Smooth cross-fade & directional slide between collapsed activation strip and expanded panel */
+.rail-view,
+.panel-view {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 170ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 150ms linear;
+}
+
 .sidebar-shell.collapsed .rail-view {
-  display: flex;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(0);
 }
 
 .sidebar-shell.collapsed .panel-view {
-  display: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.sidebar-shell[data-side="right"].collapsed .panel-view {
+  transform: translateX(12px);
+}
+
+.sidebar-shell[data-side="left"].collapsed .panel-view {
+  transform: translateX(-12px);
 }
 
 .sidebar-shell.expanded .rail-view {
-  display: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .sidebar-shell.expanded .panel-view {
-  display: flex;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(0);
 }
 
-/* Collapsed Slim Rail (44px wide) */
+/* Collapsed Slim Activation Rail */
 .rail-view {
-  width: 100%;
-  height: 100%;
-  padding: 10px 5px;
+  display: flex;
+  padding: 10px 4px;
   flex-direction: column;
   align-items: center;
   gap: 8px;
+  cursor: pointer;
+}
+
+/* Ultra-slim strip mode when user sets collapsed width < 36px (e.g., 14px–34px) */
+.sidebar-shell.compact-strip .rail-view {
+  padding: 10px 2px;
+  justify-content: center;
+  gap: 0;
+}
+
+.sidebar-shell.compact-strip .rail-view > :not(#rail-expand-btn) {
+  display: none;
+}
+
+.sidebar-shell.compact-strip #rail-expand-btn {
+  width: 100%;
+  height: 64px;
+  border-radius: 6px;
 }
 
 .rail-btn {
@@ -74,6 +126,7 @@ body.sidebar-body {
   align-items: center;
   justify-content: center;
   color: var(--text-secondary);
+  flex-shrink: 0;
   transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
 }
 
@@ -157,8 +210,7 @@ body.sidebar-body {
 
 /* Expanded Quick-Access Launcher Panel */
 .panel-view {
-  width: 100%;
-  height: 100%;
+  display: flex;
   flex-direction: column;
   min-height: 0;
 }
@@ -264,6 +316,7 @@ body.sidebar-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 8px;
   display: flex;
   flex-direction: column;

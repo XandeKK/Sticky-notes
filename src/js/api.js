@@ -48,9 +48,15 @@ export const DEFAULT_PREFERENCES = {
   globalShortcut: 'Ctrl+Alt+N',
   sidebarEnabled: true,
   sidebarPosition: 'right',
+  sidebarHorizontalAlign: 'edge',
+  sidebarVerticalAlign: 'center',
+  sidebarMonitor: 'primary',
   sidebarWidth: 280,
+  sidebarCollapsedWidth: 44,
   sidebarVerticalOffset: 0,
+  sidebarEdgeOffset: 0,
   sidebarAutoHide: true,
+  sidebarAutoHideDelayMs: 450,
   sidebarExpandOnHover: true,
   sidebarPinned: false,
   sidebarOpacity: 0.94,
@@ -403,6 +409,41 @@ export const api = {
     if (isNativeTauri()) return invoke('set_sidebar_expanded', { expanded });
   },
 
+  async repositionSidebarWindow() {
+    if (isNativeTauri()) return invoke('reposition_sidebar_window');
+    return 'Browser preview mode (run `npm run tauri dev` on Linux for native positioning)';
+  },
+
+  async getAvailableMonitors() {
+    if (isNativeTauri()) return invoke('get_available_monitors');
+    return [
+      {
+        name: 'Primary Monitor',
+        index: 0,
+        isPrimary: true,
+        x: 0,
+        y: 0,
+        width: window.screen.width || 1920,
+        height: window.screen.height || 1080,
+        logicalX: 0,
+        logicalY: 0,
+        logicalWidth: window.screen.width || 1920,
+        logicalHeight: window.screen.height || 1080,
+        scaleFactor: window.devicePixelRatio || 1,
+      },
+    ];
+  },
+
+  async logSidebarEvent(event, detail = '') {
+    if (isNativeTauri()) {
+      try {
+        await invoke('log_sidebar_event', { event, detail });
+      } catch {
+        // Ignore logging errors
+      }
+    }
+  },
+
   async openManagerWindow(tab = null) {
     if (isNativeTauri()) return invoke('open_manager_window', { tab });
     window.location.href = tab ? `index.html?tab=${encodeURIComponent(tab)}` : 'index.html';
@@ -438,7 +479,9 @@ export const api = {
       displayServer: 'Tauri WebView required (run `npm run tauri dev` on Linux)',
       desktopEnv: 'Linux Desktop (GNOME / KDE Plasma)',
       dbPath: '~/.local/share/smart-sticky-notes/notes.db',
-      altTabBehavior: 'Applies X11 EWMH UTILITY/DOCK + SKIP_TASKBAR + SKIP_PAGER hints on Linux',
+      altTabBehavior: 'Applies native org_kde_plasma_shell (Wayland) or EWMH (X11) on Linux',
+      sidebarPositionStatus: 'Native positioning requires Tauri desktop runtime',
+      monitors: [],
     };
   },
 

@@ -10,8 +10,8 @@ mod windows;
 
 use db::Database;
 use models::{
-    AppDataPayload, AppPreferences, BackupSnapshot, CreateNoteInput, CreateTaskInput, StickyNote,
-    SystemInfo, TaskItem, UpdateNoteInput, UpdateTaskInput,
+    AppDataPayload, AppPreferences, BackupSnapshot, CreateNoteInput, CreateTaskInput, MonitorInfo,
+    StickyNote, SystemInfo, TaskItem, UpdateNoteInput, UpdateTaskInput,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -236,6 +236,24 @@ fn set_sidebar_expanded(
 }
 
 #[tauri::command]
+fn reposition_sidebar_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    windows::reposition_sidebar_window(&app, &state.db, "manual_reposition")
+}
+
+#[tauri::command]
+fn get_available_monitors(app: AppHandle) -> Vec<MonitorInfo> {
+    windows::collect_monitors(&app)
+}
+
+#[tauri::command]
+fn log_sidebar_event(event: String, detail: String) {
+    eprintln!("[sidebar-hover] {} | {}", event, detail);
+}
+
+#[tauri::command]
 fn open_manager_window(app: AppHandle, tab: Option<String>) -> Result<(), String> {
     windows::open_manager_window(&app, tab)
 }
@@ -292,9 +310,9 @@ fn import_backup(
 }
 
 #[tauri::command]
-fn get_system_info(state: State<'_, AppState>) -> Result<SystemInfo, String> {
+fn get_system_info(app: AppHandle, state: State<'_, AppState>) -> Result<SystemInfo, String> {
     let guard = state.db.lock().map_err(|e| e.to_string())?;
-    Ok(windows::collect_system_info(guard.db_path_string()))
+    Ok(windows::collect_system_info(&app, guard.db_path_string()))
 }
 
 #[tauri::command]
@@ -428,6 +446,9 @@ fn main() {
             hide_sidebar_window,
             toggle_sidebar_window,
             set_sidebar_expanded,
+            reposition_sidebar_window,
+            get_available_monitors,
+            log_sidebar_event,
             open_manager_window,
             update_preferences,
             export_backup,

@@ -412,236 +412,522 @@ function renderArchiveTab() {
   });
 }
 
+async function refreshSystemInfo() {
+  try {
+    state.systemInfo = await api.getSystemInfo();
+  } catch (err) {
+    console.warn('[manager] failed to refresh system info:', err);
+  }
+}
+
 function renderSettingsTab() {
   const p = state.preferences;
   const info = state.systemInfo || {
     displayServer: 'Detecting...',
     desktopEnv: 'Linux',
+    altTabBehavior: 'Detecting...',
+    sidebarPositionStatus: 'Pending',
+    monitors: [],
     dbPath: '~/.local/share/smart-sticky-notes/notes.db',
   };
 
+  const monitors = Array.isArray(info.monitors) ? info.monitors : [];
+  const selectedMonitor = p.sidebarMonitor || 'primary';
+  const hasSelectedMonitor =
+    selectedMonitor === 'primary' || monitors.some((m) => m.name === selectedMonitor);
+
+  const monitorOptions = [
+    `<option value="primary" ${selectedMonitor === 'primary' ? 'selected' : ''}>Primary monitor (Auto)</option>`,
+    ...monitors.map((m) => {
+      const tag = m.isPrimary ? ' · Primary' : '';
+      const scaleText = Number(m.scaleFactor || 1).toFixed(2).replace(/\.00$/, '');
+      const label = `${m.name} (${m.logicalWidth}×${m.logicalHeight} @${scaleText}x${tag})`;
+      return `<option value="${escapeHtml(m.name)}" ${selectedMonitor === m.name ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+    }),
+    ...(!hasSelectedMonitor
+      ? `<option value="${escapeHtml(selectedMonitor)}" selected>${escapeHtml(selectedMonitor)} (disconnected)</option>`
+      : ''),
+  ].join('');
+
+  const collapsedWidth = Math.max(14, Math.min(64, Number(p.sidebarCollapsedWidth ?? 44)));
+  const expandedWidth = Math.max(220, Math.min(400, Number(p.sidebarWidth ?? 280)));
+  const edgeOffset = Math.max(0, Math.min(64, Number(p.sidebarEdgeOffset ?? 0)));
+  const verticalOffset = Math.max(-300, Math.min(300, Number(p.sidebarVerticalOffset ?? 0)));
+  const autoHideDelayMs = Math.max(150, Math.min(2000, Number(p.sidebarAutoHideDelayMs ?? 450)));
+  const sidebarOpacity = Number(p.sidebarOpacity ?? 0.94);
+
+  const monitorSummary =
+    monitors.length > 0
+      ? monitors
+          .map((m) => {
+            const scaleText = Number(m.scaleFactor || 1).toFixed(2).replace(/\.00$/, '');
+            return `${m.name}: ${m.logicalWidth}×${m.logicalHeight} (${m.logicalX},${m.logicalY}) @${scaleText}x${m.isPrimary ? ' [primary]' : ''}`;
+          })
+          .join(' · ')
+      : 'No monitor metadata reported yet';
+
   mainEl.innerHTML = `
-    <section class="settings-group">
-      <div class="settings-row">
+    <div class="settings-layout">
+      <div class="settings-header">
         <div>
-          <div class="settings-label">Theme</div>
-          <div class="settings-hint">Applied across the manager and all floating sticky notes</div>
+          <h2 class="settings-header-title">Application & Desktop Sidebar Settings</h2>
+          <div class="settings-header-sub">All preferences are saved to SQLite and applied to native desktop windows immediately</div>
         </div>
-        <select id="pref-theme" class="filter-select">
-          <option value="light" ${p.theme === 'light' ? 'selected' : ''}>Light</option>
-          <option value="dark" ${p.theme === 'dark' ? 'selected' : ''}>Dark</option>
-        </select>
+        <button id="btn-settings-toggle-sidebar" type="button" class="btn btn-secondary">Toggle Sidebar</button>
       </div>
 
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Weekly Reset Day</div>
-          <div class="settings-hint">Weekly checklists begin a new local period on this day</div>
+      <div class="settings-scroll" id="settings-scroll">
+        <div class="settings-section-title">Desktop Edge Sidebar — Position & Layout</div>
+        <section class="settings-group">
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Enable Desktop Edge Sidebar</div>
+              <div class="settings-hint">Discreet quick-access launcher docked to your Linux desktop screen edge</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-enabled" type="checkbox" ${p.sidebarEnabled ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Target Monitor</div>
+              <div class="settings-hint">Select which display hosts the floating sidebar (recalculates on monitor changes)</div>
+            </div>
+            <div class="settings-control">
+              <select id="pref-sidebar-monitor" class="filter-select settings-select">
+                ${monitorOptions}
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Screen Edge</div>
+              <div class="settings-hint">Dock the sidebar to the left or right border of the selected monitor</div>
+            </div>
+            <div class="settings-control">
+              <select id="pref-sidebar-pos" class="filter-select settings-select">
+                <option value="right" ${p.sidebarPosition !== 'left' ? 'selected' : ''}>Right edge</option>
+                <option value="left" ${p.sidebarPosition === 'left' ? 'selected' : ''}>Left edge</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Horizontal Alignment</div>
+              <div class="settings-hint">Flush snaps directly to the monitor border; Floating adds a subtle desktop inset</div>
+            </div>
+            <div class="settings-control">
+              <select id="pref-sidebar-halign" class="filter-select settings-select">
+                <option value="edge" ${p.sidebarHorizontalAlign !== 'floating' ? 'selected' : ''}>Flush to screen edge</option>
+                <option value="floating" ${p.sidebarHorizontalAlign === 'floating' ? 'selected' : ''}>Floating with edge gap</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Vertical Alignment</div>
+              <div class="settings-hint">Anchor the sidebar near the top, middle, or bottom of the monitor</div>
+            </div>
+            <div class="settings-control">
+              <select id="pref-sidebar-valign" class="filter-select settings-select">
+                <option value="top" ${p.sidebarVerticalAlign === 'top' ? 'selected' : ''}>Top</option>
+                <option value="center" ${!['top', 'bottom'].includes(p.sidebarVerticalAlign) ? 'selected' : ''}>Center</option>
+                <option value="bottom" ${p.sidebarVerticalAlign === 'bottom' ? 'selected' : ''}>Bottom</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Distance From Screen Edge</div>
+              <div class="settings-hint">Fine horizontal margin from the monitor border (0px = flush edge)</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-edge-offset" class="settings-range" type="range" min="0" max="64" step="2" value="${edgeOffset}" />
+              <span id="pref-sidebar-edge-offset-val" class="settings-range-val tabular">${edgeOffset}px</span>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Vertical Fine Offset</div>
+              <div class="settings-hint">Shift up (negative) or down (positive) from the chosen vertical anchor; clamped on screen</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-offset" class="settings-range" type="range" min="-300" max="300" step="10" value="${verticalOffset}" />
+              <span id="pref-sidebar-offset-val" class="settings-range-val tabular">${verticalOffset}px</span>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Expanded Sidebar Width</div>
+              <div class="settings-hint">Native window width when the sidebar drawer is open</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-width" class="settings-range" type="range" min="220" max="400" step="10" value="${expandedWidth}" />
+              <span id="pref-sidebar-width-val" class="settings-range-val tabular">${expandedWidth}px</span>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Collapsed Activation Strip Width</div>
+              <div class="settings-hint">Always stays visible at the edge (14–35px slim grip handle, 36–64px icon rail)</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-collapsed-width" class="settings-range" type="range" min="14" max="64" step="2" value="${collapsedWidth}" />
+              <span id="pref-sidebar-collapsed-width-val" class="settings-range-val tabular">${collapsedWidth}px</span>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Sidebar Opacity</div>
+              <div class="settings-hint">Adjust translucency of the desktop edge launcher</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-opacity" class="settings-range" type="range" min="0.65" max="1" step="0.03" value="${sidebarOpacity}" />
+              <span id="pref-sidebar-opacity-val" class="settings-range-val tabular">${Math.round(sidebarOpacity * 100)}%</span>
+            </div>
+          </div>
+        </section>
+
+        <div class="settings-section-title">Desktop Edge Sidebar — Auto-Hide & Interaction</div>
+        <section class="settings-group">
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Expand on Hover</div>
+              <div class="settings-hint">Smoothly expand the native sidebar window when the cursor enters the edge strip</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-hover" type="checkbox" ${p.sidebarExpandOnHover ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Auto-Hide After Mouse Leaves</div>
+              <div class="settings-hint">Collapse back to the activation strip after the delay expires unless pinned</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-autohide" type="checkbox" ${p.sidebarAutoHide ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Auto-Hide Collapse Delay</div>
+              <div class="settings-hint">Grace period before collapsing; returning the cursor cancels the timer</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-delay" class="settings-range" type="range" min="150" max="2000" step="50" value="${autoHideDelayMs}" />
+              <span id="pref-sidebar-delay-val" class="settings-range-val tabular">${autoHideDelayMs}ms</span>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Pin Sidebar Expanded</div>
+              <div class="settings-hint">Disable automatic collapsing and keep the drawer open on your desktop</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-sidebar-pinned" type="checkbox" ${p.sidebarPinned ? 'checked' : ''} />
+            </div>
+          </div>
+        </section>
+
+        <div class="settings-section-title">General & Sticky Notes</div>
+        <section class="settings-group">
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Theme</div>
+              <div class="settings-hint">Applied across the manager, sidebar, and all floating sticky notes</div>
+            </div>
+            <div class="settings-control">
+              <select id="pref-theme" class="filter-select">
+                <option value="light" ${p.theme === 'light' ? 'selected' : ''}>Light</option>
+                <option value="dark" ${p.theme === 'dark' ? 'selected' : ''}>Dark</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Weekly Reset Day</div>
+              <div class="settings-hint">Weekly checklists begin a new local period on this day</div>
+            </div>
+            <div class="settings-control">
+              <select id="pref-reset-day" class="filter-select">
+                ${WEEKDAY_NAMES.map(
+                  (name, idx) =>
+                    `<option value="${idx}" ${Number(p.weeklyResetDay) === idx ? 'selected' : ''}>${name}</option>`
+                ).join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Launch at System Startup</div>
+              <div class="settings-hint">Registers an XDG autostart desktop entry on Linux</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-autostart" type="checkbox" ${p.launchAtLogin ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Start Minimized to System Tray</div>
+              <div class="settings-hint">Keeps floating notes visible while hiding the manager window</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-start-min" type="checkbox" ${p.startMinimized ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Default Always on Top</div>
+              <div class="settings-hint">New floating sticky notes stay above other desktop windows</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-ontop" type="checkbox" ${p.defaultAlwaysOnTop ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Window Transparency</div>
+              <div class="settings-hint">Enables compositor translucency on GNOME / KDE Plasma</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-transparency" type="checkbox" ${p.windowTransparency ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Daily Incomplete Task Notifications</div>
+              <div class="settings-hint">Send native Linux desktop notifications for pending daily tasks</div>
+            </div>
+            <div class="settings-control">
+              <button id="btn-test-notif" type="button" class="btn btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Check Now</button>
+              <input id="pref-notif" type="checkbox" ${p.enableNotifications ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Global New Note Shortcut</div>
+              <div class="settings-hint">Spawns a floating note anywhere on your Linux desktop</div>
+            </div>
+            <div class="settings-control">
+              <span class="tabular" style="font-size: 12px; color: var(--text-secondary);">Ctrl+Alt+N</span>
+            </div>
+          </div>
+        </section>
+
+        <div class="settings-section-title">System & Native Window Diagnostics</div>
+        <div class="system-meta">
+          <div class="system-meta-line"><strong>Display Server:</strong> ${escapeHtml(info.displayServer)} · <strong>Desktop:</strong> ${escapeHtml(info.desktopEnv)}</div>
+          <div class="system-meta-line"><strong>Detected Monitors:</strong> <span class="tabular">${escapeHtml(monitorSummary)}</span></div>
+          <div class="system-meta-line"><strong>ALT+TAB Exclusion:</strong> ${escapeHtml(info.altTabBehavior || 'Active')}</div>
+          <div class="system-meta-line"><strong>Sidebar Native Positioning:</strong> ${escapeHtml(info.sidebarPositionStatus || 'Pending')}</div>
+          <div class="system-meta-line tabular"><strong>SQLite DB:</strong> ${escapeHtml(info.dbPath)}</div>
         </div>
-        <select id="pref-reset-day" class="filter-select">
-          ${WEEKDAY_NAMES.map(
-            (name, idx) =>
-              `<option value="${idx}" ${Number(p.weeklyResetDay) === idx ? 'selected' : ''}>${name}</option>`
-          ).join('')}
-        </select>
       </div>
 
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Launch at System Startup</div>
-          <div class="settings-hint">Registers an XDG autostart desktop entry on Linux</div>
+      <div class="settings-footer">
+        <div class="settings-footer-group">
+          <button id="btn-reposition-sidebar" type="button" class="btn btn-secondary">Apply & Reposition Sidebar</button>
+          <button id="btn-reset-sidebar" type="button" class="btn btn-secondary">Reset Sidebar Defaults</button>
         </div>
-        <input id="pref-autostart" type="checkbox" ${p.launchAtLogin ? 'checked' : ''} />
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Start Minimized to System Tray</div>
-          <div class="settings-hint">Keeps floating notes visible while hiding the manager window</div>
-        </div>
-        <input id="pref-start-min" type="checkbox" ${p.startMinimized ? 'checked' : ''} />
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Default Always on Top</div>
-          <div class="settings-hint">New floating sticky notes stay above other desktop windows</div>
-        </div>
-        <input id="pref-ontop" type="checkbox" ${p.defaultAlwaysOnTop ? 'checked' : ''} />
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Window Transparency</div>
-          <div class="settings-hint">Enables compositor translucency on GNOME / KDE Plasma</div>
-        </div>
-        <input id="pref-transparency" type="checkbox" ${p.windowTransparency ? 'checked' : ''} />
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Daily Incomplete Task Notifications</div>
-          <div class="settings-hint">Send native Linux desktop notifications for pending daily tasks</div>
-        </div>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <button id="btn-test-notif" type="button" class="btn btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Check Now</button>
-          <input id="pref-notif" type="checkbox" ${p.enableNotifications ? 'checked' : ''} />
+        <div class="settings-footer-group">
+          <button id="btn-export" type="button" class="btn btn-secondary">Export Backup</button>
+          <button id="btn-import" type="button" class="btn btn-secondary">Import Backup</button>
         </div>
       </div>
-    </section>
-
-    <section class="settings-group">
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Desktop Edge Sidebar</div>
-          <div class="settings-hint">Discreet quick-access launcher attached to the screen edge</div>
-        </div>
-        <input id="pref-sidebar-enabled" type="checkbox" ${p.sidebarEnabled ? 'checked' : ''} />
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Sidebar Screen Edge</div>
-          <div class="settings-hint">Attach to the right or left border of your Linux desktop</div>
-        </div>
-        <select id="pref-sidebar-pos" class="filter-select">
-          <option value="right" ${p.sidebarPosition !== 'left' ? 'selected' : ''}>Right edge</option>
-          <option value="left" ${p.sidebarPosition === 'left' ? 'selected' : ''}>Left edge</option>
-        </select>
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Expanded Sidebar Width</div>
-          <div class="settings-hint">Width of the quick-access panel when expanded</div>
-        </div>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <input id="pref-sidebar-width" type="range" min="220" max="380" step="10" value="${Number(p.sidebarWidth || 280)}" style="width: 96px;" />
-          <span id="pref-sidebar-width-val" class="tabular" style="font-size: 11.5px; min-width: 38px; text-align: right;">${Number(p.sidebarWidth || 280)}px</span>
-        </div>
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Vertical Offset</div>
-          <div class="settings-hint">0px centers vertically; negative moves up, positive moves down</div>
-        </div>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <input id="pref-sidebar-offset" type="range" min="-280" max="280" step="20" value="${Number(p.sidebarVerticalOffset || 0)}" style="width: 96px;" />
-          <span id="pref-sidebar-offset-val" class="tabular" style="font-size: 11.5px; min-width: 44px; text-align: right;">${Number(p.sidebarVerticalOffset || 0)}px</span>
-        </div>
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Expand on Hover</div>
-          <div class="settings-hint">Smoothly open the launcher when moving the cursor over the edge rail</div>
-        </div>
-        <input id="pref-sidebar-hover" type="checkbox" ${p.sidebarExpandOnHover ? 'checked' : ''} />
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Auto-Hide After Mouse Leaves</div>
-          <div class="settings-hint">Collapse back to the narrow edge rail after a short delay</div>
-        </div>
-        <input id="pref-sidebar-autohide" type="checkbox" ${p.sidebarAutoHide ? 'checked' : ''} />
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Pin Sidebar Expanded</div>
-          <div class="settings-hint">Keep the launcher panel open without auto-collapsing</div>
-        </div>
-        <input id="pref-sidebar-pinned" type="checkbox" ${p.sidebarPinned ? 'checked' : ''} />
-      </div>
-
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Sidebar Opacity</div>
-          <div class="settings-hint">Adjust translucency of the desktop edge launcher</div>
-        </div>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <input id="pref-sidebar-opacity" type="range" min="0.65" max="1" step="0.03" value="${Number(p.sidebarOpacity ?? 0.94)}" style="width: 96px;" />
-          <span id="pref-sidebar-opacity-val" class="tabular" style="font-size: 11.5px; min-width: 36px; text-align: right;">${Math.round(Number(p.sidebarOpacity ?? 0.94) * 100)}%</span>
-        </div>
-      </div>
-    </section>
-
-    <section class="settings-group">
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Global New Note Shortcut</div>
-          <div class="settings-hint">Spawns a floating note anywhere on your Linux desktop</div>
-        </div>
-        <span class="tabular" style="font-size: 12px; color: var(--text-secondary);">Ctrl+Alt+N</span>
-      </div>
-      <div class="settings-row">
-        <div>
-          <div class="settings-label">Local Backup (JSON)</div>
-          <div class="settings-hint">Export or restore notes, tasks, and full completion history</div>
-        </div>
-        <div style="display: flex; gap: 6px;">
-          <button id="btn-export" type="button" class="btn btn-secondary">Export</button>
-          <button id="btn-import" type="button" class="btn btn-secondary">Import</button>
-        </div>
-      </div>
-    </section>
-
-    <div class="system-meta">
-      <div><strong>Display Server:</strong> ${escapeHtml(info.displayServer)} · <strong>Desktop:</strong> ${escapeHtml(info.desktopEnv)}</div>
-      <div><strong>ALT+TAB Exclusion:</strong> ${escapeHtml(info.altTabBehavior || 'X11 EWMH UTILITY/DOCK + SKIP_TASKBAR + SKIP_PAGER')}</div>
-      <div class="tabular" style="word-break: break-all;"><strong>SQLite DB:</strong> ${escapeHtml(info.dbPath)}</div>
     </div>
   `;
 
-  const savePrefPatch = async (patch) => {
+  const savePrefPatch = async (patch, toastMsg = 'Preferences saved.') => {
+    const scrollEl = mainEl.querySelector('#settings-scroll');
+    const savedScrollTop = scrollEl ? scrollEl.scrollTop : 0;
     state.preferences = { ...state.preferences, ...patch };
     applyTheme();
-    await api.updatePreferences(state.preferences);
-    render();
-    showToast('Preferences saved.');
+    try {
+      await api.updatePreferences(state.preferences);
+      await refreshSystemInfo();
+      render();
+      const nextScrollEl = mainEl.querySelector('#settings-scroll');
+      if (nextScrollEl) nextScrollEl.scrollTop = savedScrollTop;
+      showToast(toastMsg);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save preferences.');
+    }
   };
 
-  mainEl.querySelector('#pref-theme')?.addEventListener('change', (e) => savePrefPatch({ theme: e.target.value }));
-  mainEl.querySelector('#pref-reset-day')?.addEventListener('change', (e) => savePrefPatch({ weeklyResetDay: Number(e.target.value) }));
-  mainEl.querySelector('#pref-autostart')?.addEventListener('change', (e) => savePrefPatch({ launchAtLogin: e.target.checked }));
-  mainEl.querySelector('#pref-start-min')?.addEventListener('change', (e) => savePrefPatch({ startMinimized: e.target.checked }));
-  mainEl.querySelector('#pref-ontop')?.addEventListener('change', (e) => savePrefPatch({ defaultAlwaysOnTop: e.target.checked }));
-  mainEl.querySelector('#pref-transparency')?.addEventListener('change', (e) => savePrefPatch({ windowTransparency: e.target.checked }));
-  mainEl.querySelector('#pref-notif')?.addEventListener('change', (e) => savePrefPatch({ enableNotifications: e.target.checked }));
+  // Sidebar positioning & layout controls
+  mainEl.querySelector('#btn-settings-toggle-sidebar')?.addEventListener('click', async () => {
+    await api.toggleSidebarWindow();
+  });
+  mainEl.querySelector('#pref-sidebar-enabled')?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarEnabled: e.target.checked })
+  );
+  mainEl.querySelector('#pref-sidebar-monitor')?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarMonitor: e.target.value }, 'Sidebar moved to selected monitor.')
+  );
+  mainEl.querySelector('#pref-sidebar-pos')?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarPosition: e.target.value }, `Sidebar docked to ${e.target.value} edge.`)
+  );
+  mainEl.querySelector('#pref-sidebar-halign')?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarHorizontalAlign: e.target.value })
+  );
+  mainEl.querySelector('#pref-sidebar-valign')?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarVerticalAlign: e.target.value })
+  );
 
-  mainEl.querySelector('#pref-sidebar-enabled')?.addEventListener('change', (e) => savePrefPatch({ sidebarEnabled: e.target.checked }));
-  mainEl.querySelector('#pref-sidebar-pos')?.addEventListener('change', (e) => savePrefPatch({ sidebarPosition: e.target.value }));
-  mainEl.querySelector('#pref-sidebar-hover')?.addEventListener('change', (e) => savePrefPatch({ sidebarExpandOnHover: e.target.checked }));
-  mainEl.querySelector('#pref-sidebar-autohide')?.addEventListener('change', (e) => savePrefPatch({ sidebarAutoHide: e.target.checked }));
-  mainEl.querySelector('#pref-sidebar-pinned')?.addEventListener('change', (e) => savePrefPatch({ sidebarPinned: e.target.checked }));
-
-  const widthSlider = mainEl.querySelector('#pref-sidebar-width');
-  widthSlider?.addEventListener('input', (e) => {
-    const label = mainEl.querySelector('#pref-sidebar-width-val');
+  const edgeOffsetSlider = mainEl.querySelector('#pref-sidebar-edge-offset');
+  edgeOffsetSlider?.addEventListener('input', (e) => {
+    const label = mainEl.querySelector('#pref-sidebar-edge-offset-val');
     if (label) label.textContent = `${e.target.value}px`;
   });
-  widthSlider?.addEventListener('change', (e) => savePrefPatch({ sidebarWidth: Number(e.target.value) }));
+  edgeOffsetSlider?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarEdgeOffset: Number(e.target.value) })
+  );
 
   const offsetSlider = mainEl.querySelector('#pref-sidebar-offset');
   offsetSlider?.addEventListener('input', (e) => {
     const label = mainEl.querySelector('#pref-sidebar-offset-val');
     if (label) label.textContent = `${e.target.value}px`;
   });
-  offsetSlider?.addEventListener('change', (e) => savePrefPatch({ sidebarVerticalOffset: Number(e.target.value) }));
+  offsetSlider?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarVerticalOffset: Number(e.target.value) })
+  );
+
+  const widthSlider = mainEl.querySelector('#pref-sidebar-width');
+  widthSlider?.addEventListener('input', (e) => {
+    const label = mainEl.querySelector('#pref-sidebar-width-val');
+    if (label) label.textContent = `${e.target.value}px`;
+  });
+  widthSlider?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarWidth: Number(e.target.value) })
+  );
+
+  const collapsedSlider = mainEl.querySelector('#pref-sidebar-collapsed-width');
+  collapsedSlider?.addEventListener('input', (e) => {
+    const label = mainEl.querySelector('#pref-sidebar-collapsed-width-val');
+    if (label) label.textContent = `${e.target.value}px`;
+  });
+  collapsedSlider?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarCollapsedWidth: Number(e.target.value) })
+  );
 
   const opSlider = mainEl.querySelector('#pref-sidebar-opacity');
   opSlider?.addEventListener('input', (e) => {
     const label = mainEl.querySelector('#pref-sidebar-opacity-val');
     if (label) label.textContent = `${Math.round(Number(e.target.value) * 100)}%`;
   });
-  opSlider?.addEventListener('change', (e) => savePrefPatch({ sidebarOpacity: Number(e.target.value) }));
+  opSlider?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarOpacity: Number(e.target.value) })
+  );
+
+  // Auto-hide & interaction controls
+  mainEl.querySelector('#pref-sidebar-hover')?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarExpandOnHover: e.target.checked })
+  );
+  mainEl.querySelector('#pref-sidebar-autohide')?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarAutoHide: e.target.checked })
+  );
+
+  const delaySlider = mainEl.querySelector('#pref-sidebar-delay');
+  delaySlider?.addEventListener('input', (e) => {
+    const label = mainEl.querySelector('#pref-sidebar-delay-val');
+    if (label) label.textContent = `${e.target.value}ms`;
+  });
+  delaySlider?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarAutoHideDelayMs: Number(e.target.value) })
+  );
+
+  mainEl.querySelector('#pref-sidebar-pinned')?.addEventListener('change', (e) =>
+    savePrefPatch({ sidebarPinned: e.target.checked })
+  );
+
+  // General settings controls
+  mainEl.querySelector('#pref-theme')?.addEventListener('change', (e) =>
+    savePrefPatch({ theme: e.target.value })
+  );
+  mainEl.querySelector('#pref-reset-day')?.addEventListener('change', (e) =>
+    savePrefPatch({ weeklyResetDay: Number(e.target.value) })
+  );
+  mainEl.querySelector('#pref-autostart')?.addEventListener('change', (e) =>
+    savePrefPatch({ launchAtLogin: e.target.checked })
+  );
+  mainEl.querySelector('#pref-start-min')?.addEventListener('change', (e) =>
+    savePrefPatch({ startMinimized: e.target.checked })
+  );
+  mainEl.querySelector('#pref-ontop')?.addEventListener('change', (e) =>
+    savePrefPatch({ defaultAlwaysOnTop: e.target.checked })
+  );
+  mainEl.querySelector('#pref-transparency')?.addEventListener('change', (e) =>
+    savePrefPatch({ windowTransparency: e.target.checked })
+  );
+  mainEl.querySelector('#pref-notif')?.addEventListener('change', (e) =>
+    savePrefPatch({ enableNotifications: e.target.checked })
+  );
 
   mainEl.querySelector('#btn-test-notif')?.addEventListener('click', async () => {
     const pending = await api.sendDailyReminder();
     showToast(pending > 0 ? `${pending} daily task(s) still pending.` : 'All daily tasks completed.');
   });
+
+  // Fixed footer actions
+  mainEl.querySelector('#btn-reposition-sidebar')?.addEventListener('click', async () => {
+    const scrollEl = mainEl.querySelector('#settings-scroll');
+    const savedScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+    try {
+      const status = await api.repositionSidebarWindow();
+      await refreshSystemInfo();
+      render();
+      const nextScrollEl = mainEl.querySelector('#settings-scroll');
+      if (nextScrollEl) nextScrollEl.scrollTop = savedScrollTop;
+      showToast(status || 'Sidebar repositioned.');
+    } catch (err) {
+      await refreshSystemInfo();
+      render();
+      const nextScrollEl = mainEl.querySelector('#settings-scroll');
+      if (nextScrollEl) nextScrollEl.scrollTop = savedScrollTop;
+      showToast(err instanceof Error ? err.message : 'Repositioning failed.');
+    }
+  });
+
+  mainEl.querySelector('#btn-reset-sidebar')?.addEventListener('click', () =>
+    savePrefPatch(
+      {
+        sidebarEnabled: true,
+        sidebarPosition: DEFAULT_PREFERENCES.sidebarPosition,
+        sidebarHorizontalAlign: DEFAULT_PREFERENCES.sidebarHorizontalAlign,
+        sidebarVerticalAlign: DEFAULT_PREFERENCES.sidebarVerticalAlign,
+        sidebarMonitor: DEFAULT_PREFERENCES.sidebarMonitor,
+        sidebarWidth: DEFAULT_PREFERENCES.sidebarWidth,
+        sidebarCollapsedWidth: DEFAULT_PREFERENCES.sidebarCollapsedWidth,
+        sidebarEdgeOffset: DEFAULT_PREFERENCES.sidebarEdgeOffset,
+        sidebarVerticalOffset: DEFAULT_PREFERENCES.sidebarVerticalOffset,
+        sidebarAutoHide: DEFAULT_PREFERENCES.sidebarAutoHide,
+        sidebarAutoHideDelayMs: DEFAULT_PREFERENCES.sidebarAutoHideDelayMs,
+        sidebarExpandOnHover: DEFAULT_PREFERENCES.sidebarExpandOnHover,
+        sidebarPinned: DEFAULT_PREFERENCES.sidebarPinned,
+        sidebarOpacity: DEFAULT_PREFERENCES.sidebarOpacity,
+      },
+      'Sidebar settings reset to defaults.'
+    )
+  );
 
   mainEl.querySelector('#btn-export')?.addEventListener('click', async () => {
     const backup = await api.exportBackup();
@@ -661,14 +947,26 @@ function renderSettingsTab() {
 }
 
 function render() {
+  const prevSettingsScroll = mainEl.querySelector('#settings-scroll');
+  const savedSettingsScrollTop =
+    state.activeTab === 'settings' && prevSettingsScroll ? prevSettingsScroll.scrollTop : null;
+
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
   });
 
+  mainEl.classList.toggle('settings-mode', state.activeTab === 'settings');
+
   if (state.activeTab === 'notes') renderNotesTab();
   else if (state.activeTab === 'history') renderHistoryTab();
   else if (state.activeTab === 'archive') renderArchiveTab();
-  else renderSettingsTab();
+  else {
+    renderSettingsTab();
+    if (savedSettingsScrollTop !== null) {
+      const nextScroll = mainEl.querySelector('#settings-scroll');
+      if (nextScroll) nextScroll.scrollTop = savedSettingsScrollTop;
+    }
+  }
 }
 
 async function refreshData() {
@@ -677,6 +975,9 @@ async function refreshData() {
   state.tasks = data.tasks || [];
   state.completions = data.completions || [];
   state.preferences = { ...state.preferences, ...(data.preferences || {}) };
+  if (state.activeTab === 'settings') {
+    await refreshSystemInfo();
+  }
   applyTheme();
   render();
 }
@@ -780,8 +1081,11 @@ createForm.addEventListener('submit', async (e) => {
 });
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', async () => {
     state.activeTab = btn.getAttribute('data-tab');
+    if (state.activeTab === 'settings') {
+      await refreshSystemInfo();
+    }
     render();
   });
 });
@@ -826,9 +1130,12 @@ importInput.addEventListener('change', async (e) => {
   await refreshData();
   await onAppEvent('notes-changed', refreshData);
   await onAppEvent('preferences-changed', refreshData);
-  await onAppEvent('navigate-manager-tab', (tab) => {
+  await onAppEvent('navigate-manager-tab', async (tab) => {
     if (['notes', 'history', 'archive', 'settings'].includes(tab)) {
       state.activeTab = tab;
+      if (tab === 'settings') {
+        await refreshSystemInfo();
+      }
       render();
     }
   });
