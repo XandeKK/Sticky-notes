@@ -403,6 +403,12 @@ export const api = {
   async toggleSidebarWindow() {
     if (isNativeTauri()) return invoke('toggle_sidebar_window');
     window.location.href = 'sidebar.html';
+    return 'collapsed';
+  },
+
+  async getSidebarVisibility() {
+    if (isNativeTauri()) return invoke('get_sidebar_visibility');
+    return 'collapsed';
   },
 
   async setSidebarExpanded(expanded) {

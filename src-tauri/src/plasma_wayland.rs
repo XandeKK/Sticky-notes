@@ -156,13 +156,51 @@ mod imp {
         PLASMA_MANAGER.get_or_init(|| Mutex::new(PlasmaManager::new()))
     }
 
-    /// Extracts the native Wayland `wl_display` and `wl_surface` pointers from a Tauri window
-    /// using `raw-window-handle`. Never confuses Tauri window labels with Wayland surfaces.
+    /// Safely extracts the native Wayland `wl_display` and `wl_surface` pointers from a mapped
+    /// Tauri GTK3 window using `raw-window-handle`.
+    ///
+    /// CRITICAL (tao 0.37.3 on GTK3 Wayland):
+    /// `tao`'s `window_handle()` calls `NonNull::new_unchecked(gdk_wayland_window_get_wl_surface(...))`.
+    /// On GTK3 Wayland, `gdk_wayland_window_get_wl_surface` returns NULL whenever the window is
+    /// hidden, unmapped, unrealized, or destroyed, which triggers a panic inside `tao`.
+    /// We therefore verify GTK/GDK lifecycle readiness BEFORE calling `display_handle()` or `window_handle()`.
     fn extract_wayland_handles(
         window: &WebviewWindow,
         role: PlasmaWindowRole,
     ) -> Option<(*mut c_void, *mut c_void)> {
+        use gtk::prelude::WidgetExt;
+
         let label = window.label();
+
+        let Ok(gtk_win) = window.gtk_window() else {
+            eprintln!(
+                "[plasma-wayland] Window '{}' ({}) has no gtk::ApplicationWindow; deferring handle access.",
+                label,
+                role.as_str()
+            );
+            return None;
+        };
+
+        let realized = gtk_win.is_realized();
+        let mapped = gtk_win.is_mapped();
+        let visible = gtk_win.is_visible();
+        let gdk_ready = gtk_win
+            .window()
+            .map(|gdk_win| !gdk_win.is_destroyed() && gdk_win.is_visible())
+            .unwrap_or(false);
+
+        if !realized || !mapped || !visible || !gdk_ready {
+            eprintln!(
+                "[plasma-wayland] Window '{}' ({}) not mapped/visible yet (realized={}, mapped={}, visible={}, gdk_ready={}); deferring wl_surface access until GTK map.",
+                label,
+                role.as_str(),
+                realized,
+                mapped,
+                visible,
+                gdk_ready
+            );
+            return None;
+        }
 
         let display_handle = match window.display_handle() {
             Ok(h) => h,
@@ -521,9 +559,22 @@ mod imp {
         }
     }
 
+    /// Stores desired logical `(x, y)` coordinates in memory without accessing native GTK/Wayland
+    /// handles. Applied automatically as soon as GTK maps the window's `wl_surface`.
+    pub fn set_desired_position(window_label: &str, x: i32, y: i32) {
+        if window_label == "main" {
+            return;
+        }
+        if let Ok(mut guard) = manager().lock() {
+            guard
+                .desired_positions
+                .insert(window_label.to_string(), (x, y));
+        }
+    }
+
     /// Positions a Wayland window natively using `org_kde_plasma_surface.set_position(x, y)`.
     /// Coordinates are logical desktop coordinates matching KWin's global output layout.
-    /// Never silently fakes success if `org_kde_plasma_shell` is unavailable or fails.
+    /// Never calls `window_handle()` on an unmapped/hidden window and never silently fakes success.
     pub fn set_window_position(
         window: &WebviewWindow,
         role: PlasmaWindowRole,
@@ -581,7 +632,7 @@ mod imp {
                             }
                         };
                     }
-                    // Surface not yet in `active_surfaces`: defer to GTK main thread below.
+                    // Surface not yet in `active_surfaces`: defer safely to GTK main thread below.
                 }
                 PlasmaProtocolState::Unavailable(reason) => {
                     let msg = format!(
@@ -593,19 +644,25 @@ mod imp {
                     return Err(msg);
                 }
                 PlasmaProtocolState::Uninitialized => {
-                    // Defer bind + position to GTK main thread below.
+                    // Defer bind + position safely to GTK main thread below.
                 }
             }
         }
 
-        // Dispatch bind + position on the GTK main thread (never touch GTK handles from worker threads).
+        // Dispatch bind + position on the GTK main thread ONLY if the window is currently mapped.
+        // If hidden/unmapped, `connect_map` will bind & apply `(x, y)` automatically on next show.
         let win_for_main = window.clone();
         let _ = window.run_on_main_thread(move || {
-            apply_to_window(&win_for_main, role);
+            use gtk::prelude::WidgetExt;
+            if let Ok(gtk_win) = win_for_main.gtk_window() {
+                if gtk_win.is_realized() && gtk_win.is_mapped() && gtk_win.is_visible() {
+                    apply_to_window(&win_for_main, role);
+                }
+            }
         });
 
         let msg = format!(
-            "Queued org_kde_plasma_surface.set_position({}, {}) on GTK main thread for '{}' (applies immediately once wl_surface maps)",
+            "Queued org_kde_plasma_surface.set_position({}, {}) for '{}' (applies automatically when mapped)",
             x, y, label
         );
         eprintln!("[plasma-wayland] {}", msg);
@@ -683,6 +740,8 @@ mod imp {
 
     pub fn apply_to_window(_window: &WebviewWindow, _role: PlasmaWindowRole) {}
 
+    pub fn set_desired_position(_window_label: &str, _x: i32, _y: i32) {}
+
     pub fn set_window_position(
         _window: &WebviewWindow,
         _role: PlasmaWindowRole,
@@ -704,6 +763,6 @@ mod imp {
 }
 
 pub use imp::{
-    apply_to_window, last_position_status, release_window_surface, set_window_position,
-    status_summary,
+    apply_to_window, last_position_status, release_window_surface, set_desired_position,
+    set_window_position, status_summary,
 };

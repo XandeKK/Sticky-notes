@@ -23,7 +23,25 @@ const state = {
   modalKind: 'checklist',
   modalRecurrence: 'daily',
   modalColor: 'butter',
+  sidebarVisibility: 'collapsed', // hidden | collapsed | expanded
 };
+
+function syncSidebarToggleButtons() {
+  const isHidden = state.sidebarVisibility === 'hidden';
+  const navBtn = document.getElementById('btn-toggle-sidebar');
+  if (navBtn) {
+    navBtn.textContent = isHidden ? 'Show Sidebar' : 'Hide Sidebar';
+    navBtn.setAttribute('aria-pressed', String(!isHidden));
+    navBtn.title = isHidden
+      ? 'Show Desktop Edge Sidebar'
+      : 'Hide Desktop Edge Sidebar';
+  }
+  const settingsBtn = document.getElementById('btn-settings-toggle-sidebar');
+  if (settingsBtn) {
+    settingsBtn.textContent = isHidden ? 'Show Sidebar' : 'Hide Sidebar';
+    settingsBtn.setAttribute('aria-pressed', String(!isHidden));
+  }
+}
 
 const mainEl = document.getElementById('manager-main');
 const toastEl = document.getElementById('toast');
@@ -473,7 +491,9 @@ function renderSettingsTab() {
           <h2 class="settings-header-title">Application & Desktop Sidebar Settings</h2>
           <div class="settings-header-sub">All preferences are saved to SQLite and applied to native desktop windows immediately</div>
         </div>
-        <button id="btn-settings-toggle-sidebar" type="button" class="btn btn-secondary">Toggle Sidebar</button>
+        <button id="btn-settings-toggle-sidebar" type="button" class="btn btn-secondary">${
+          state.sidebarVisibility === 'hidden' ? 'Show Sidebar' : 'Hide Sidebar'
+        }</button>
       </div>
 
       <div class="settings-scroll" id="settings-scroll">
@@ -775,7 +795,11 @@ function renderSettingsTab() {
 
   // Sidebar positioning & layout controls
   mainEl.querySelector('#btn-settings-toggle-sidebar')?.addEventListener('click', async () => {
-    await api.toggleSidebarWindow();
+    const nextVis = await api.toggleSidebarWindow();
+    if (['hidden', 'collapsed', 'expanded'].includes(nextVis)) {
+      state.sidebarVisibility = nextVis;
+      syncSidebarToggleButtons();
+    }
   });
   mainEl.querySelector('#pref-sidebar-enabled')?.addEventListener('change', (e) =>
     savePrefPatch({ sidebarEnabled: e.target.checked })
@@ -1091,7 +1115,11 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 });
 
 document.getElementById('btn-toggle-sidebar')?.addEventListener('click', async () => {
-  await api.toggleSidebarWindow();
+  const nextVis = await api.toggleSidebarWindow();
+  if (['hidden', 'collapsed', 'expanded'].includes(nextVis)) {
+    state.sidebarVisibility = nextVis;
+    syncSidebarToggleButtons();
+  }
 });
 
 document.getElementById('btn-show-all').addEventListener('click', async () => {
@@ -1127,9 +1155,21 @@ importInput.addEventListener('change', async (e) => {
 // Initialize Manager window
 (async function init() {
   state.systemInfo = await api.getSystemInfo();
+  const initialVis = await api.getSidebarVisibility();
+  if (['hidden', 'collapsed', 'expanded'].includes(initialVis)) {
+    state.sidebarVisibility = initialVis;
+  }
+  syncSidebarToggleButtons();
   await refreshData();
   await onAppEvent('notes-changed', refreshData);
   await onAppEvent('preferences-changed', refreshData);
+  await onAppEvent('sidebar-state-changed', (payload) => {
+    const nextVis = typeof payload === 'object' && payload ? payload.visibility : null;
+    if (['hidden', 'collapsed', 'expanded'].includes(nextVis)) {
+      state.sidebarVisibility = nextVis;
+      syncSidebarToggleButtons();
+    }
+  });
   await onAppEvent('navigate-manager-tab', async (tab) => {
     if (['notes', 'history', 'archive', 'settings'].includes(tab)) {
       state.activeTab = tab;

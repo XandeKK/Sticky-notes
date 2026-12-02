@@ -222,8 +222,13 @@ fn hide_sidebar_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn toggle_sidebar_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn toggle_sidebar_window(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     windows::toggle_sidebar_window(&app, &state.db)
+}
+
+#[tauri::command]
+fn get_sidebar_visibility() -> String {
+    windows::get_sidebar_visibility().as_str().to_string()
 }
 
 #[tauri::command]
@@ -445,6 +450,7 @@ fn main() {
             open_sidebar_window,
             hide_sidebar_window,
             toggle_sidebar_window,
+            get_sidebar_visibility,
             set_sidebar_expanded,
             reposition_sidebar_window,
             get_available_monitors,

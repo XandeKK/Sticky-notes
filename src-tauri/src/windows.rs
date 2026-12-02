@@ -1,14 +1,15 @@
 use crate::db::Database;
 use crate::linux_wm::{
     cleanup_window_surface, configure_sidebar_window, configure_sticky_note_window,
-    describe_alt_tab_behavior, describe_sidebar_position_status, install_sidebar_native_hooks,
-    is_wayland_session, reinforce_skip_switcher_post_show, resize_and_position_sidebar_native,
+    describe_alt_tab_behavior, describe_sidebar_position_status, hide_sidebar_native,
+    install_sidebar_native_hooks, is_wayland_session, reinforce_skip_switcher_post_show,
+    resize_and_position_sidebar_native,
 };
 use crate::models::{AppPreferences, MonitorInfo, SidebarGeometrySnapshot, StickyNote, SystemInfo};
 use crate::plasma_wayland::PlasmaWindowRole;
 use std::env;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, Monitor, Size, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
@@ -19,13 +20,106 @@ pub const SIDEBAR_LABEL: &str = "sidebar";
 pub const SIDEBAR_MIN_COLLAPSED_WIDTH: f64 = 14.0;
 pub const SIDEBAR_DEFAULT_HEIGHT: f64 = 480.0;
 
-/// Tracks whether the sidebar is currently expanded so monitor changes and live preference
-/// updates preserve the user's current expanded/collapsed state.
-static SIDEBAR_EXPANDED_STATE: AtomicBool = AtomicBool::new(false);
+/// Single authoritative visibility state for the Desktop Edge Sidebar.
+/// Clearly distinguishes between completely hidden (`Hidden`), temporarily collapsed to the
+/// activation strip (`Collapsed`), and expanded/pinned (`Expanded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarVisibility {
+    Hidden,
+    Collapsed,
+    Expanded,
+}
 
-/// Monotonic sequence number for sidebar resize/reposition requests so an older queued
-/// GTK main-thread or idle pass can never override a newer expand/collapse operation.
+impl SidebarVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SidebarVisibility::Hidden => "hidden",
+            SidebarVisibility::Collapsed => "collapsed",
+            SidebarVisibility::Expanded => "expanded",
+        }
+    }
+
+    pub fn is_visible(self) -> bool {
+        !matches!(self, SidebarVisibility::Hidden)
+    }
+
+    pub fn is_expanded(self) -> bool {
+        matches!(self, SidebarVisibility::Expanded)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SidebarRuntimeState {
+    visibility: SidebarVisibility,
+    /// True when the user explicitly hid the sidebar via the Toggle button or window close,
+    /// preventing unrelated preference updates from unexpectedly popping the sidebar back up.
+    manually_hidden: bool,
+}
+
+static SIDEBAR_STATE: OnceLock<Mutex<SidebarRuntimeState>> = OnceLock::new();
+
+/// Monotonic sequence number for all sidebar show/hide/resize/reposition operations so an older
+/// queued GTK main-thread or idle closure can never override a newer transition.
 static SIDEBAR_RESIZE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sidebar_state_mutex() -> &'static Mutex<SidebarRuntimeState> {
+    SIDEBAR_STATE.get_or_init(|| {
+        Mutex::new(SidebarRuntimeState {
+            visibility: SidebarVisibility::Hidden,
+            manually_hidden: false,
+        })
+    })
+}
+
+pub fn get_sidebar_visibility() -> SidebarVisibility {
+    sidebar_state_mutex()
+        .lock()
+        .map(|g| g.visibility)
+        .unwrap_or(SidebarVisibility::Hidden)
+}
+
+fn get_sidebar_runtime_state() -> SidebarRuntimeState {
+    sidebar_state_mutex()
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(SidebarRuntimeState {
+            visibility: SidebarVisibility::Hidden,
+            manually_hidden: false,
+        })
+}
+
+fn set_sidebar_runtime_state(
+    visibility: SidebarVisibility,
+    manually_hidden: bool,
+) -> SidebarVisibility {
+    match sidebar_state_mutex().lock() {
+        Ok(mut guard) => {
+            let prev = guard.visibility;
+            guard.visibility = visibility;
+            guard.manually_hidden = manually_hidden;
+            prev
+        }
+        Err(_) => SidebarVisibility::Hidden,
+    }
+}
+
+fn emit_sidebar_state_changed(
+    app: &AppHandle,
+    visibility: SidebarVisibility,
+    pinned: bool,
+    seq: u64,
+) {
+    let _ = app.emit(
+        "sidebar-state-changed",
+        serde_json::json!({
+            "visibility": visibility.as_str(),
+            "expanded": visibility.is_expanded(),
+            "visible": visibility.is_visible(),
+            "pinned": pinned,
+            "seq": seq
+        }),
+    );
+}
 
 pub fn note_window_label(note_id: &str) -> String {
     format!("sticky-{}", note_id)
@@ -209,12 +303,13 @@ fn compute_sidebar_bounds(
     })
 }
 
-/// Applies authoritative native size and screen-edge position to the sidebar window on the GTK
-/// main thread with monotonic sequence protection (`SIDEBAR_RESIZE_SEQ`) and full diagnostic logs.
+/// Applies authoritative native size and screen-edge position (and optionally shows the window)
+/// on the GTK main thread with monotonic sequence protection (`SIDEBAR_RESIZE_SEQ`).
 fn apply_sidebar_geometry(
     window: &WebviewWindow,
     prefs: &AppPreferences,
     expanded: bool,
+    show_window: bool,
     reason: &str,
 ) -> Result<SidebarGeometrySnapshot, String> {
     let display_server = display_server_name();
@@ -241,6 +336,10 @@ fn apply_sidebar_geometry(
         let _ = window.set_min_size(Some(fallback_size));
         let _ = window.set_max_size(Some(fallback_size));
         let _ = window.set_size(fallback_size);
+        if show_window {
+            let _ = window.show();
+            reinforce_skip_switcher_post_show(window, PlasmaWindowRole::Sidebar);
+        }
         return Err(msg);
     };
 
@@ -259,10 +358,13 @@ fn apply_sidebar_geometry(
         .unwrap_or_else(|| "unavailable (Wayland xdg-shell does not expose global pos)".to_string());
 
     eprintln!(
-        "[sidebar-pos] seq={} ({}) state={} | display={} | monitor='{}' (idx={}, primary={}) physical={}x{}@({},{}) logical={}x{}@({},{}) scale={:.2} | cfgCollapsed={}px cfgExpanded={}px | before={:.0}x{:.0} @ {} -> target={:.0}x{:.0} @ ({},{}) [edge={}, hAlign={}, vAlign={}, edgeOffset={}, vOffset={}]",
+        "[sidebar-pos] seq={} ({}) state={} show={} pinned={} autoHide={} | display={} | monitor='{}' (idx={}, primary={}) physical={}x{}@({},{}) logical={}x{}@({},{}) scale={:.2} | cfgCollapsed={}px cfgExpanded={}px | before={:.0}x{:.0} @ {} -> target={:.0}x{:.0} @ ({},{}) [edge={}, hAlign={}, vAlign={}, edgeOffset={}, vOffset={}]",
         seq,
         reason,
         state_label,
+        show_window,
+        prefs.sidebar_pinned,
+        prefs.sidebar_auto_hide,
         display_server,
         bounds.monitor.name,
         bounds.monitor.index,
@@ -299,6 +401,7 @@ fn apply_sidebar_geometry(
         bounds.target_x,
         bounds.target_y,
         expanded,
+        show_window,
         configured_collapsed_w,
         configured_expanded_w,
         seq,
@@ -333,8 +436,8 @@ pub fn open_manager_window(app: &AppHandle, tab: Option<String>) -> Result<(), S
     Ok(())
 }
 
-/// Spawns or updates the discreet Desktop Edge Sidebar window.
-/// Independent of the Main Manager window and individual sticky notes.
+/// Spawns or shows the discreet Desktop Edge Sidebar window using the single authoritative
+/// visibility state. Independent of the Main Manager window and individual sticky notes.
 pub fn open_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<(), String> {
     let prefs = db
         .lock()
@@ -343,19 +446,40 @@ pub fn open_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result
         .map_err(|e| e.to_string())?;
 
     if !prefs.sidebar_enabled {
-        hide_sidebar_window(app);
+        hide_sidebar_with_reason(app, "disabled_in_prefs", false);
         return Ok(());
     }
 
     let expanded = prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
-    SIDEBAR_EXPANDED_STATE.store(expanded, Ordering::SeqCst);
+    let target_vis = if expanded {
+        SidebarVisibility::Expanded
+    } else {
+        SidebarVisibility::Collapsed
+    };
+    let prev_vis = set_sidebar_runtime_state(target_vis, false);
     let target_width = effective_sidebar_width(&prefs, expanded);
 
+    eprintln!(
+        "[sidebar-lifecycle] open_sidebar_window: {} -> {} (pinned={}, auto_hide={}, target_w={:.0}px)",
+        prev_vis.as_str(),
+        target_vis.as_str(),
+        prefs.sidebar_pinned,
+        prefs.sidebar_auto_hide,
+        target_width
+    );
+
     if let Some(existing) = app.get_webview_window(SIDEBAR_LABEL) {
-        let _ = existing.show();
-        reinforce_skip_switcher_post_show(&existing, PlasmaWindowRole::Sidebar);
-        let _ = apply_sidebar_geometry(&existing, &prefs, expanded, "open_existing_sidebar");
-        let _ = app.emit("sidebar-state-changed", expanded);
+        let seq = match apply_sidebar_geometry(
+            &existing,
+            &prefs,
+            expanded,
+            true,
+            "show_existing_sidebar",
+        ) {
+            Ok(snap) => snap.seq,
+            Err(_) => SIDEBAR_RESIZE_SEQ.load(Ordering::SeqCst),
+        };
+        emit_sidebar_state_changed(app, target_vis, prefs.sidebar_pinned, seq);
         return Ok(());
     }
 
@@ -385,31 +509,25 @@ pub fn open_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result
 
     let window = builder.build().map_err(|e| e.to_string())?;
 
-    // Configure native Wayland org_kde_plasma_shell hooks (or X11 DOCK/EWMH hints before map)
+    // 1. Register native Wayland org_kde_plasma_shell map/unmap/destroy hooks BEFORE `show()`
+    //    so GTK's `connect_map` binds the `wl_surface` on its very first frame without ever
+    //    calling `window_handle()` before the surface exists.
     configure_sidebar_window(&window);
 
-    // Compute and queue/apply initial screen-edge position before mapping so KWin places
-    // the sidebar directly at the chosen edge on its very first frame.
-    let _ = apply_sidebar_geometry(&window, &prefs, expanded, "initial_sidebar_launch");
-
-    let _ = window.show();
-    reinforce_skip_switcher_post_show(&window, PlasmaWindowRole::Sidebar);
-
-    // Install native GTK3 pointer crossing + GDK monitor/resolution change listeners
+    // 2. Install native GTK3 pointer crossing + GDK monitor/resolution change listeners BEFORE `show()`.
     let app_for_screen = app.clone();
     let db_for_screen = Arc::clone(db);
     install_sidebar_native_hooks(&window, move || {
         let _ = reposition_sidebar_window(&app_for_screen, &db_for_screen, "screen_change");
     });
 
-    // Closing the sidebar hides it without closing notes or quitting; scale factor changes re-anchor it.
-    let win_clone = window.clone();
+    // 3. Closing the sidebar hides it via the authoritative lifecycle path; scale factor changes re-anchor it.
     let app_for_events = app.clone();
     let db_for_events = Arc::clone(db);
     window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
-            let _ = win_clone.hide();
+            hide_sidebar_with_reason(&app_for_events, "window_close_requested", true);
         }
         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
             eprintln!(
@@ -425,40 +543,100 @@ pub fn open_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result
         _ => {}
     });
 
+    // 4. Queue initial screen-edge position, enforce exact native dimensions, and call `show()`
+    //    atomically on the GTK main thread (FIFO after hooks above).
+    let seq = match apply_sidebar_geometry(
+        &window,
+        &prefs,
+        expanded,
+        true,
+        "initial_sidebar_launch",
+    ) {
+        Ok(snap) => snap.seq,
+        Err(_) => SIDEBAR_RESIZE_SEQ.load(Ordering::SeqCst),
+    };
+    emit_sidebar_state_changed(app, target_vis, prefs.sidebar_pinned, seq);
+
     Ok(())
 }
 
-pub fn hide_sidebar_window(app: &AppHandle) {
+fn hide_sidebar_with_reason(app: &AppHandle, reason: &str, manual: bool) {
+    // Advance sequence number first so any in-flight expand/collapse/idle GTK pass is cancelled.
+    let seq = SIDEBAR_RESIZE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let prev_vis = set_sidebar_runtime_state(SidebarVisibility::Hidden, manual);
+
+    eprintln!(
+        "[sidebar-lifecycle] seq={} hide_sidebar ({}): {} -> hidden (manual={})",
+        seq,
+        reason,
+        prev_vis.as_str(),
+        manual
+    );
+
+    emit_sidebar_state_changed(app, SidebarVisibility::Hidden, false, seq);
+
     if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
-        let _ = win.hide();
+        hide_sidebar_native(&win, seq, &SIDEBAR_RESIZE_SEQ, reason.to_string());
     }
 }
 
-pub fn toggle_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
-        if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
-            return Ok(());
-        }
+pub fn hide_sidebar_window(app: &AppHandle) {
+    hide_sidebar_with_reason(app, "hide_sidebar_command", true);
+}
+
+/// Deterministically toggles the Desktop Edge Sidebar using the single authoritative visibility
+/// state (`hidden` <-> `collapsed`/`expanded`). Never relies on racy GTK `is_visible()` probes
+/// and never panics when toggled repeatedly.
+pub fn toggle_sidebar_window(
+    app: &AppHandle,
+    db: &Arc<Mutex<Database>>,
+) -> Result<String, String> {
+    let current = get_sidebar_visibility();
+    eprintln!(
+        "[sidebar-lifecycle] toggle_sidebar_window requested (current={})",
+        current.as_str()
+    );
+
+    if current.is_visible() {
+        hide_sidebar_with_reason(app, "user_toggle", true);
+        return Ok(SidebarVisibility::Hidden.as_str().to_string());
     }
+
+    let mut reenabled_prefs: Option<AppPreferences> = None;
     if let Ok(guard) = db.lock() {
         if let Ok(mut prefs) = guard.get_preferences() {
             if !prefs.sidebar_enabled {
                 prefs.sidebar_enabled = true;
                 let _ = guard.save_preferences(&prefs);
+                reenabled_prefs = Some(prefs);
             }
         }
     }
-    open_sidebar_window(app, db)
+    if let Some(prefs) = reenabled_prefs {
+        let _ = app.emit("preferences-changed", &prefs);
+    }
+
+    open_sidebar_window(app, db)?;
+    Ok(get_sidebar_visibility().as_str().to_string())
 }
 
 /// Resizes & re-anchors the native Desktop Sidebar window when hovering/clicking/collapsing.
 /// Returns the authoritative `SidebarGeometrySnapshot` so the frontend CSS stays 100% synced.
+/// Safely no-ops if the sidebar is currently `Hidden` so hover/timer races can never unhide it.
 pub fn set_sidebar_expanded(
     app: &AppHandle,
     db: &Arc<Mutex<Database>>,
     expanded: bool,
 ) -> Result<Option<SidebarGeometrySnapshot>, String> {
+    let current = get_sidebar_visibility();
+    if !current.is_visible() {
+        eprintln!(
+            "[sidebar-lifecycle] Ignoring set_sidebar_expanded({}) because sidebar visibility is 'hidden'.",
+            expanded
+        );
+        return Ok(None);
+    }
+
     let prefs = db
         .lock()
         .map_err(|e| e.to_string())?
@@ -466,7 +644,22 @@ pub fn set_sidebar_expanded(
         .map_err(|e| e.to_string())?;
 
     let effective_expanded = expanded || prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
-    SIDEBAR_EXPANDED_STATE.store(effective_expanded, Ordering::SeqCst);
+    let next_vis = if effective_expanded {
+        SidebarVisibility::Expanded
+    } else {
+        SidebarVisibility::Collapsed
+    };
+    let prev_vis = set_sidebar_runtime_state(next_vis, false);
+
+    eprintln!(
+        "[sidebar-lifecycle] set_sidebar_expanded(req={}, effective={}): {} -> {} (pinned={}, auto_hide={})",
+        expanded,
+        effective_expanded,
+        prev_vis.as_str(),
+        next_vis.as_str(),
+        prefs.sidebar_pinned,
+        prefs.sidebar_auto_hide
+    );
 
     if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
         let reason = if effective_expanded {
@@ -474,7 +667,8 @@ pub fn set_sidebar_expanded(
         } else {
             "sidebar_collapse"
         };
-        let snapshot = apply_sidebar_geometry(&win, &prefs, effective_expanded, reason)?;
+        let snapshot = apply_sidebar_geometry(&win, &prefs, effective_expanded, false, reason)?;
+        emit_sidebar_state_changed(app, next_vis, prefs.sidebar_pinned, snapshot.seq);
         return Ok(Some(snapshot));
     }
     Ok(None)
@@ -497,11 +691,30 @@ pub fn reposition_sidebar_window(
         return Ok("Sidebar is currently disabled.".to_string());
     }
 
-    let expanded =
-        SIDEBAR_EXPANDED_STATE.load(Ordering::SeqCst) || prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
+    let rt = get_sidebar_runtime_state();
+    if !rt.visibility.is_visible() {
+        if reason == "manual_reposition" {
+            open_sidebar_window(app, db)?;
+            return Ok(describe_sidebar_position_status());
+        }
+        eprintln!(
+            "[sidebar-pos] Skipping reposition ({}): sidebar is currently hidden.",
+            reason
+        );
+        return Ok("Sidebar is currently hidden; updated position will apply on next show.".to_string());
+    }
+
+    let expanded = rt.visibility.is_expanded() || prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
+    let next_vis = if expanded {
+        SidebarVisibility::Expanded
+    } else {
+        SidebarVisibility::Collapsed
+    };
+    set_sidebar_runtime_state(next_vis, false);
 
     if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
-        let snapshot = apply_sidebar_geometry(&win, &prefs, expanded, reason)?;
+        let snapshot = apply_sidebar_geometry(&win, &prefs, expanded, false, reason)?;
+        emit_sidebar_state_changed(app, next_vis, prefs.sidebar_pinned, snapshot.seq);
         Ok(snapshot.position_status)
     } else {
         open_sidebar_window(app, db)?;
@@ -510,7 +723,7 @@ pub fn reposition_sidebar_window(
 }
 
 /// Live-applies updated sidebar preferences (enabled, monitor, side, alignments, offsets, widths,
-/// auto-hide, pin) immediately to the native sidebar window.
+/// auto-hide, pin) immediately to the native sidebar window without overriding a manual Hide.
 pub fn apply_sidebar_preferences(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<(), String> {
     let prefs = db
         .lock()
@@ -519,20 +732,39 @@ pub fn apply_sidebar_preferences(app: &AppHandle, db: &Arc<Mutex<Database>>) -> 
         .map_err(|e| e.to_string())?;
 
     if !prefs.sidebar_enabled {
-        hide_sidebar_window(app);
+        hide_sidebar_with_reason(app, "disabled_in_prefs", false);
         return Ok(());
+    }
+
+    let rt = get_sidebar_runtime_state();
+    if !rt.visibility.is_visible() {
+        if rt.manually_hidden {
+            eprintln!(
+                "[sidebar-lifecycle] apply_sidebar_preferences: sidebar remains manually hidden."
+            );
+            return Ok(());
+        }
+        return open_sidebar_window(app, db);
     }
 
     if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
         let expanded = if prefs.sidebar_pinned || !prefs.sidebar_auto_hide {
             true
         } else {
-            SIDEBAR_EXPANDED_STATE.load(Ordering::SeqCst)
+            rt.visibility.is_expanded()
         };
-        SIDEBAR_EXPANDED_STATE.store(expanded, Ordering::SeqCst);
-        let _ = apply_sidebar_geometry(&win, &prefs, expanded, "preferences_updated");
-        let _ = win.show();
-        reinforce_skip_switcher_post_show(&win, PlasmaWindowRole::Sidebar);
+        let next_vis = if expanded {
+            SidebarVisibility::Expanded
+        } else {
+            SidebarVisibility::Collapsed
+        };
+        set_sidebar_runtime_state(next_vis, false);
+        let seq = match apply_sidebar_geometry(&win, &prefs, expanded, false, "preferences_updated")
+        {
+            Ok(snap) => snap.seq,
+            Err(_) => SIDEBAR_RESIZE_SEQ.load(Ordering::SeqCst),
+        };
+        emit_sidebar_state_changed(app, next_vis, prefs.sidebar_pinned, seq);
     } else {
         open_sidebar_window(app, db)?;
     }

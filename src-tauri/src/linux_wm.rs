@@ -51,16 +51,11 @@ pub fn log_session_environment() {
     }
 }
 
-/// Checks via `raw-window-handle` whether a specific window is backed by Wayland (never guessing
-/// when the actual runtime GDK display handle is available).
+/// Determines whether a window runs on Wayland without invoking `raw-window-handle`
+/// (`display_handle()` / `window_handle()`) on unmapped windows or off the GTK main thread.
 #[cfg(target_os = "linux")]
-fn is_wayland_window(window: &WebviewWindow) -> bool {
-    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-
-    match window.display_handle() {
-        Ok(handle) => matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)),
-        Err(_) => is_wayland_session(),
-    }
+fn is_wayland_window(_window: &WebviewWindow) -> bool {
+    is_wayland_session()
 }
 
 /// Tracks which window labels already have GTK3 Wayland `map`/`unmap`/`destroy` lifecycle hooks
@@ -168,7 +163,12 @@ where
 
                 let win_enter = win_for_main.clone();
                 gtk_win.connect_enter_notify_event(move |_w, ev| {
-                    if ev.detail() != gdk::NotifyType::Inferior {
+                    // Symmetric filtering with leave-notify: only normal crossing events
+                    // outside child transitions emit enter so grab/ungrab/state changes never
+                    // leave `pointerInside` stuck true and break auto-hide.
+                    if ev.detail() != gdk::NotifyType::Inferior
+                        && ev.mode() == gdk::CrossingMode::Normal
+                    {
                         eprintln!(
                             "[sidebar-hover] Native GTK enter-notify (mode={:?}, detail={:?})",
                             ev.mode(),
@@ -300,6 +300,7 @@ pub fn resize_and_position_sidebar_native(
     target_x: i32,
     target_y: i32,
     expanded: bool,
+    show_window: bool,
     configured_collapsed_w: i32,
     configured_expanded_w: i32,
     seq: u64,
@@ -324,6 +325,12 @@ pub fn resize_and_position_sidebar_native(
     let target_h_i32 = target_h.round().max(180.0) as i32;
     let state_label = if expanded { "expanded" } else { "collapsed" };
 
+    // Always store desired Wayland coordinates in memory first so if `show()` maps a brand new
+    // `wl_surface`, GTK's `connect_map` hook places it at the exact edge on its first frame.
+    if is_wayland_window(window) {
+        plasma_wayland::set_desired_position(window.label(), target_x, target_y);
+    }
+
     let win_main = window.clone();
     let _ = window.run_on_main_thread(move || {
         if latest_seq.load(Ordering::SeqCst) != seq {
@@ -335,13 +342,27 @@ pub fn resize_and_position_sidebar_native(
             return;
         }
 
+        let gtk_win_opt = win_main.gtk_window().ok();
+        let is_currently_mapped = gtk_win_opt
+            .as_ref()
+            .map(|g| g.is_realized() && g.is_mapped() && g.is_visible())
+            .unwrap_or(false);
+
+        // If this is a hover/resize pass (not an explicit show) and the window is currently hidden,
+        // abort safely without touching GTK/Wayland handles or popping the hidden window back up.
+        if !show_window && !is_currently_mapped {
+            eprintln!(
+                "[sidebar-resize] seq={} skipped ({}): sidebar window is hidden/unmapped",
+                seq, reason
+            );
+            return;
+        }
+
         let scale = win_main.scale_factor().unwrap_or(1.0).max(0.5);
         let tauri_before = win_main
             .inner_size()
             .ok()
             .map(|s| ((s.width as f64 / scale).round() as i32, (s.height as f64 / scale).round() as i32));
-
-        let gtk_win_opt = win_main.gtk_window().ok();
         let gtk_before = gtk_win_opt.as_ref().map(|g| g.size());
         let actual_before_w = gtk_before
             .map(|(w, _)| w)
@@ -350,10 +371,12 @@ pub fn resize_and_position_sidebar_native(
         let shrinking = target_w_i32 < actual_before_w;
 
         eprintln!(
-            "[sidebar-resize] seq={} START ({}) | state={} | cfgCollapsed={}px cfgExpanded={}px | before: gtk={:?} tauriLogical={:?} | target={}x{} @ ({},{}) | shrinking={}",
+            "[sidebar-resize] seq={} START ({}) | state={} show={} mapped={} | cfgCollapsed={}px cfgExpanded={}px | before: gtk={:?} tauriLogical={:?} | target={}x{} @ ({},{}) | shrinking={}",
             seq,
             reason,
             state_label,
+            show_window,
+            is_currently_mapped,
             configured_collapsed_w,
             configured_expanded_w,
             gtk_before,
@@ -377,13 +400,23 @@ pub fn resize_and_position_sidebar_native(
 
         // 2. Apply Tauri min/max bounds in safe order so min_size never transiently exceeds max_size.
         if shrinking {
-            let _ = win_main.set_min_size(Some(logical_target));
-            let _ = win_main.set_max_size(Some(logical_target));
+            if let Err(err) = win_main.set_min_size(Some(logical_target)) {
+                eprintln!("[sidebar-resize] seq={} set_min_size error: {}", seq, err);
+            }
+            if let Err(err) = win_main.set_max_size(Some(logical_target)) {
+                eprintln!("[sidebar-resize] seq={} set_max_size error: {}", seq, err);
+            }
         } else {
-            let _ = win_main.set_max_size(Some(logical_target));
-            let _ = win_main.set_min_size(Some(logical_target));
+            if let Err(err) = win_main.set_max_size(Some(logical_target)) {
+                eprintln!("[sidebar-resize] seq={} set_max_size error: {}", seq, err);
+            }
+            if let Err(err) = win_main.set_min_size(Some(logical_target)) {
+                eprintln!("[sidebar-resize] seq={} set_min_size error: {}", seq, err);
+            }
         }
-        let _ = win_main.set_size(logical_target);
+        if let Err(err) = win_main.set_size(logical_target) {
+            eprintln!("[sidebar-resize] seq={} set_size error: {}", seq, err);
+        }
 
         // 3. Enforce exact GTK3 top-level size directly on the GTK main thread so GTK immediately
         //    commits the new Wayland xdg_toplevel surface size.
@@ -394,15 +427,27 @@ pub fn resize_and_position_sidebar_native(
             gtk_win.queue_resize();
         }
 
-        // 4. Position the native window AFTER updating its dimensions so KWin receives the exact
-        //    edge coordinate matching `target_w_i32` (never clamping an old wider frame).
-        let pos_res = position_sidebar_window(&win_main, target_x, target_y);
-        match &pos_res {
-            Ok(detail) => eprintln!("[sidebar-resize] seq={} pos pass-1 OK: {}", seq, detail),
-            Err(err) => eprintln!("[sidebar-resize] seq={} pos pass-1 ERR: {}", seq, err),
+        // 4. Show window if requested and not yet visible. On Wayland, `connect_map` will safely
+        //    bind `org_kde_plasma_surface` + apply `(target_x, target_y)` as soon as `wl_surface` exists.
+        if show_window && !is_currently_mapped {
+            if let Err(err) = win_main.show() {
+                eprintln!("[sidebar-resize] seq={} win.show() error: {}", seq, err);
+            }
+            reinforce_skip_switcher_post_show(&win_main, PlasmaWindowRole::Sidebar);
         }
 
-        // 5. Post-layout idle verification & re-enforcement pass (runs once GTK commits the frame).
+        // 5. If the window is ALREADY mapped and visible, apply native position right now.
+        //    If it was just shown, skip calling `window_handle()` synchronously before map;
+        //    `connect_map` + the idle pass below will position it once mapped.
+        if is_currently_mapped || !is_wayland_window(&win_main) {
+            let pos_res = position_sidebar_window(&win_main, target_x, target_y);
+            match &pos_res {
+                Ok(detail) => eprintln!("[sidebar-resize] seq={} pos pass-1 OK: {}", seq, detail),
+                Err(err) => eprintln!("[sidebar-resize] seq={} pos pass-1 ERR: {}", seq, err),
+            }
+        }
+
+        // 6. Post-layout idle verification & re-enforcement pass (runs once GTK commits the frame).
         let win_idle = win_main.clone();
         let reason_idle = reason.clone();
         gtk::glib::idle_add_local_once(move || {
@@ -410,32 +455,40 @@ pub fn resize_and_position_sidebar_native(
                 return;
             }
 
-            let mut gtk_after = None;
-            if let Ok(gtk_win) = win_idle.gtk_window() {
-                let (cur_w, cur_h) = gtk_win.size();
-                if (cur_w - target_w_i32).abs() > 1 || (cur_h - target_h_i32).abs() > 1 {
-                    eprintln!(
-                        "[sidebar-resize] seq={} idle corrective resize: gtk currently {}x{}, forcing {}x{}",
-                        seq, cur_w, cur_h, target_w_i32, target_h_i32
-                    );
-                    for child in gtk_win.children() {
-                        clear_child_size_requests(&child);
-                    }
-                    if target_w_i32 < cur_w {
-                        let _ = win_idle.set_min_size(Some(logical_target));
-                        let _ = win_idle.set_max_size(Some(logical_target));
-                    } else {
-                        let _ = win_idle.set_max_size(Some(logical_target));
-                        let _ = win_idle.set_min_size(Some(logical_target));
-                    }
-                    let _ = win_idle.set_size(logical_target);
-                    gtk_win.set_size_request(target_w_i32, target_h_i32);
-                    gtk_win.set_default_size(target_w_i32, target_h_i32);
-                    gtk_win.resize(target_w_i32, target_h_i32);
-                    gtk_win.queue_resize();
-                }
-                gtk_after = Some(gtk_win.size());
+            let Ok(gtk_win) = win_idle.gtk_window() else {
+                return;
+            };
+            if !gtk_win.is_realized() || !gtk_win.is_mapped() || !gtk_win.is_visible() {
+                eprintln!(
+                    "[sidebar-resize] seq={} idle skipped: window no longer mapped/visible",
+                    seq
+                );
+                return;
             }
+
+            let (cur_w, cur_h) = gtk_win.size();
+            if (cur_w - target_w_i32).abs() > 1 || (cur_h - target_h_i32).abs() > 1 {
+                eprintln!(
+                    "[sidebar-resize] seq={} idle corrective resize: gtk currently {}x{}, forcing {}x{}",
+                    seq, cur_w, cur_h, target_w_i32, target_h_i32
+                );
+                for child in gtk_win.children() {
+                    clear_child_size_requests(&child);
+                }
+                if target_w_i32 < cur_w {
+                    let _ = win_idle.set_min_size(Some(logical_target));
+                    let _ = win_idle.set_max_size(Some(logical_target));
+                } else {
+                    let _ = win_idle.set_max_size(Some(logical_target));
+                    let _ = win_idle.set_min_size(Some(logical_target));
+                }
+                let _ = win_idle.set_size(logical_target);
+                gtk_win.set_size_request(target_w_i32, target_h_i32);
+                gtk_win.set_default_size(target_w_i32, target_h_i32);
+                gtk_win.resize(target_w_i32, target_h_i32);
+                gtk_win.queue_resize();
+            }
+            let gtk_after = Some(gtk_win.size());
 
             // Re-send native Wayland/X11 edge position once the resized buffer is allocated so
             // KWin always locks the collapsed/expanded surface flush to the configured edge.
@@ -485,6 +538,34 @@ pub fn resize_and_position_sidebar_native(
     });
 }
 
+/// Safely hides the sidebar window on the GTK main thread, guarded by `latest_seq` so an
+/// older hide can never override a newer show click.
+#[cfg(target_os = "linux")]
+pub fn hide_sidebar_native(
+    window: &WebviewWindow,
+    seq: u64,
+    latest_seq: &'static std::sync::atomic::AtomicU64,
+    reason: String,
+) {
+    use std::sync::atomic::Ordering;
+
+    let win_main = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        if latest_seq.load(Ordering::SeqCst) != seq {
+            eprintln!(
+                "[sidebar-lifecycle] seq={} hide skipped (superseded by seq={})",
+                seq,
+                latest_seq.load(Ordering::SeqCst)
+            );
+            return;
+        }
+        eprintln!("[sidebar-lifecycle] seq={} hiding native sidebar window ({})", seq, reason);
+        if let Err(err) = win_main.hide() {
+            eprintln!("[sidebar-lifecycle] seq={} win.hide() error: {}", seq, err);
+        }
+    });
+}
+
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub fn resize_and_position_sidebar_native(
@@ -494,6 +575,7 @@ pub fn resize_and_position_sidebar_native(
     target_x: i32,
     target_y: i32,
     _expanded: bool,
+    show_window: bool,
     _configured_collapsed_w: i32,
     _configured_expanded_w: i32,
     _seq: u64,
@@ -505,7 +587,20 @@ pub fn resize_and_position_sidebar_native(
     let _ = window.set_min_size(Some(size));
     let _ = window.set_max_size(Some(size));
     let _ = window.set_size(size);
+    if show_window {
+        let _ = window.show();
+    }
     let _ = position_sidebar_window(window, target_x, target_y);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn hide_sidebar_native(
+    window: &WebviewWindow,
+    _seq: u64,
+    _latest_seq: &'static std::sync::atomic::AtomicU64,
+    _reason: String,
+) {
+    let _ = window.hide();
 }
 
 /// Configures native Linux window behavior for an individual Sticky Note (`sticky-*`):
@@ -577,7 +672,7 @@ pub fn configure_sidebar_window(_window: &WebviewWindow) {}
 /// - **X11**: Re-asserts `_NET_WM_STATE_SKIP_TASKBAR` and `_NET_WM_STATE_SKIP_PAGER`.
 #[cfg(target_os = "linux")]
 pub fn reinforce_skip_switcher_post_show(window: &WebviewWindow, role: PlasmaWindowRole) {
-    use gtk::prelude::GtkWindowExt;
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
 
     if window.label() == "main" {
         return;
@@ -588,7 +683,13 @@ pub fn reinforce_skip_switcher_post_show(window: &WebviewWindow, role: PlasmaWin
         let _ = window.run_on_main_thread(move || {
             let win_idle = win_for_main.clone();
             gtk::glib::idle_add_local_once(move || {
-                plasma_wayland::apply_to_window(&win_idle, role);
+                // Only invoke `apply_to_window` if the window is still mapped & visible;
+                // prevents `tao` `NonNull::new_unchecked` panics if the window was rapidly hidden.
+                if let Ok(gtk_win) = win_idle.gtk_window() {
+                    if gtk_win.is_realized() && gtk_win.is_mapped() && gtk_win.is_visible() {
+                        plasma_wayland::apply_to_window(&win_idle, role);
+                    }
+                }
             });
         });
         return;
