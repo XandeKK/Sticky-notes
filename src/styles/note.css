@@ -1,0 +1,444 @@
+/* Independent Floating Desktop Sticky Note Window (note.html) */
+
+html,
+body.note-body {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+}
+
+.note-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--note-border);
+  background: var(--note-bg);
+  overflow: hidden;
+  --note-bg: var(--note-butter-bg);
+  --note-head: var(--note-butter-head);
+  --note-border: var(--note-butter-border);
+  --note-bar: var(--note-butter-bar);
+}
+
+.note-shell[data-color="paper"] {
+  --note-bg: var(--note-paper-bg);
+  --note-head: var(--note-paper-head);
+  --note-border: var(--note-paper-border);
+  --note-bar: var(--note-paper-bar);
+}
+
+.note-shell[data-color="butter"] {
+  --note-bg: var(--note-butter-bg);
+  --note-head: var(--note-butter-head);
+  --note-border: var(--note-butter-border);
+  --note-bar: var(--note-butter-bar);
+}
+
+.note-shell[data-color="sage"] {
+  --note-bg: var(--note-sage-bg);
+  --note-head: var(--note-sage-head);
+  --note-border: var(--note-sage-border);
+  --note-bar: var(--note-sage-bar);
+}
+
+.note-shell[data-color="sky"] {
+  --note-bg: var(--note-sky-bg);
+  --note-head: var(--note-sky-head);
+  --note-border: var(--note-sky-border);
+  --note-bar: var(--note-sky-bar);
+}
+
+.note-shell[data-color="rose"] {
+  --note-bg: var(--note-rose-bg);
+  --note-head: var(--note-rose-head);
+  --note-border: var(--note-rose-border);
+  --note-bar: var(--note-rose-bar);
+}
+
+.note-shell[data-color="lavender"] {
+  --note-bg: var(--note-lavender-bg);
+  --note-head: var(--note-lavender-head);
+  --note-border: var(--note-lavender-border);
+  --note-bar: var(--note-lavender-bar);
+}
+
+/* Native Draggable Title Bar */
+.note-titlebar {
+  height: 40px;
+  padding: 0 8px 0 12px;
+  background: var(--note-head);
+  border-bottom: 1px solid var(--note-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  user-select: none;
+  cursor: grab;
+}
+
+.note-titlebar:active {
+  cursor: grabbing;
+}
+
+.note-title-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 3px 4px;
+  border-radius: 4px;
+  cursor: text;
+}
+
+.note-title-input:focus {
+  background: rgba(255, 255, 255, 0.5);
+}
+
+:root[data-theme="dark"] .note-title-input:focus {
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.window-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* Color & Opacity Popover Strip */
+.style-drawer {
+  padding: 8px 12px;
+  background: var(--note-head);
+  border-bottom: 1px solid var(--note-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.style-drawer.hidden {
+  display: none;
+}
+
+.opacity-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.opacity-control input[type="range"] {
+  width: 68px;
+  accent-color: var(--note-bar);
+}
+
+/* Checklist Progress Header */
+.note-progress-bar {
+  padding: 8px 12px 7px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  flex-shrink: 0;
+}
+
+:root[data-theme="dark"] .note-progress-bar {
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+.note-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-bottom: 5px;
+}
+
+.bar-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.09);
+  overflow: hidden;
+}
+
+:root[data-theme="dark"] .bar-track {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--note-bar);
+  transition: width 160ms ease;
+}
+
+/* Checklist Filter Tabs */
+.checklist-filters {
+  padding: 6px 12px 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.filter-pills {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.05);
+}
+
+:root[data-theme="dark"] .filter-pills {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.filter-tab {
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.filter-tab.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+/* Task List Inside Floating Window */
+.note-content-area {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.task-list {
+  padding: 4px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 6px;
+  border-radius: 6px;
+  transition: background-color 110ms ease;
+}
+
+.task-item:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+:root[data-theme="dark"] .task-item:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.task-item.drag-over {
+  box-shadow: inset 0 2px 0 0 #3b82f6;
+}
+
+.task-grip {
+  color: var(--text-muted);
+  opacity: 0;
+  cursor: grab;
+  padding-top: 2px;
+  font-size: 11px;
+  user-select: none;
+}
+
+.task-item:hover .task-grip {
+  opacity: 0.7;
+}
+
+.task-check {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.55);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+:root[data-theme="dark"] .task-check {
+  background: transparent;
+}
+
+.task-check.checked {
+  background: var(--note-bar);
+  border-color: var(--note-bar);
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .task-check.checked {
+  color: #11141b;
+}
+
+.task-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.task-title {
+  font-size: 13px;
+  line-height: 1.35;
+  word-break: break-word;
+  cursor: pointer;
+}
+
+.task-title.done {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.task-details {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.task-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 110ms ease;
+  flex-shrink: 0;
+}
+
+.task-item:hover .task-actions,
+.task-item:focus-within .task-actions {
+  opacity: 1;
+}
+
+.task-mini-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.task-mini-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.task-mini-btn.delete:hover {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.task-edit-box {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.task-edit-input {
+  width: 100%;
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  font-size: 12.5px;
+}
+
+.task-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+/* Add Task Footer */
+.add-task-form {
+  padding: 8px 10px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+:root[data-theme="dark"] .add-task-form {
+  border-top-color: rgba(255, 255, 255, 0.07);
+}
+
+.add-task-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.add-task-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  padding: 3px 2px;
+}
+
+.add-task-input::placeholder {
+  color: var(--text-muted);
+}
+
+.add-details-input {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+}
+
+:root[data-theme="dark"] .add-details-input {
+  background: rgba(0, 0, 0, 0.25);
+}
+
+/* Plain Text Note Editor */
+.plain-note-editor {
+  flex: 1;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 12px 13px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  resize: none;
+}
+
+.plain-note-editor:focus {
+  outline: none;
+}
+
+.empty-tasks {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}

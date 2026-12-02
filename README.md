@@ -1,89 +1,33 @@
-# Smart Sticky Notes
+# Smart Sticky Notes – Native Linux Desktop Application
 
-A lightweight, offline-first sticky notes and recurring checklist desktop application for Linux (Tauri + Rust + SQLite), with an interactive web preview.
+A lightweight, offline-first **Linux desktop Sticky Notes & Recurring Checklist application** built with **Tauri 2.x, Rust, SQLite, HTML5, CSS3, and Vanilla JavaScript**.
 
-## Features at a Glance
-
-- **Floating Sticky Notes & Dashboard**: Manage notes in an organized dashboard (**Overview**) or arrange them as draggable, resizable, pinnable floating windows (**Floating Desktop**).
-- **Recurring Checklists (Daily, Weekly, Monthly)**: Track recurring tasks with automatic local-date period resets and circular + bar progress indicators.
-- **Preserved Completion History**: Task completions are stored per local recurrence period (`daily:YYYY-MM-DD`, `weekly:YYYY-MM-DD`, `monthly:YYYY-MM`), so resets never erase past records.
-- **Full Task Management**: Add, inline-edit, add optional details, filter **All / Pending / Done**, and reorder tasks with drag-and-drop.
-- **Offline Storage & Backups**: Persists automatically to local SQLite (`~/.local/share/smart-sticky-notes/notes.db`) on Linux or browser local storage in the web preview, with JSON export and import.
-- **Light & Dark Themes**: Curated soft paper color themes (`Paper`, `Butter`, `Sage`, `Sky`, `Blush`, `Mist`) calibrated for both light and dark modes.
+Each sticky note runs as its own independent, frameless floating Linux desktop window directly on your desktop (GNOME, KDE Plasma, X11, and Wayland) — never confined to a browser tab.
 
 ---
 
-## How to Use the App
+## Project Architecture
 
-### 1. Creating Notes & Checklists
-- Click **New Note** (or press `Alt + N`) to create a plain-text sticky note.
-- Click **New Checklist** (or press `Alt + C`) to create a **Daily**, **Weekly**, or **Monthly** recurring checklist. You can choose a color theme, icon, and paste initial tasks (one per line).
-
-### 2. Managing Tasks Inside a Checklist
-- **Add tasks**: Type in the `Add a task...` field at the bottom of any checklist. Click `+ Details` to attach an optional note before pressing **Enter** or **Add**.
-- **Complete / uncomplete**: Click the checkbox or task title to toggle completion for the current local period.
-- **Filter tasks**: Switch between **All**, **Pending**, and **Done** tabs on any checklist.
-- **Edit or delete**: Hover over a task and click the pencil icon to edit its title/details, or the trash icon to remove it.
-- **Reorder tasks**: Drag any task by its left grip handle (or use the up/down arrows on hover).
-- **Customize a checklist**: Double-click the title to rename it, or click the `...` menu to change its color theme, switch recurrence cadence, archive, or delete it.
-
-### 3. Using the Floating Desktop View
-- Open **Floating Desktop** in the sidebar (or press `Alt + D`), or click the layers icon on any dashboard card to jump straight to that note on the desktop.
-- **Move**: Drag the note's top title bar.
-- **Resize**: Drag the bottom-right corner handle.
-- **Always on Top**: Click the **Pin** icon in the title bar to keep a note layered above other notes.
-- **Color & Transparency**: Click the **Palette** icon in the title bar to switch colors or adjust note opacity.
-- **Minimize / Hide**: Click the chevron to shade/collapse a note into its title bar, or click the eye-off icon to hide it into the sidebar **Hidden in Tray** list (click any hidden note there to restore it).
-- **Tidy Layout**: Click **Tidy layout** in the top bar to neatly align all visible floating notes into a grid.
-
-### 4. Reviewing Completion History & Testing Period Resets
-- Open **History** in the sidebar and choose **Daily**, **Weekly**, or **Monthly**.
-- Select any past period on the left to inspect which tasks were completed and which stayed pending.
-- To verify automatic resets without waiting for midnight, use the `+1 Day`, `+1 Week`, or `+1 Month` buttons in the top bar of **History**, then click **Return to Today** when done.
-
-### 5. Search, Archive, Preferences & Backups
-- **Search**: Click the top-right search bar (or press `Ctrl + K`) to filter across note titles, note text, task titles, and task details.
-- **Archive**: Archive old notes from their `...` menu to keep your workspace uncluttered while keeping historical records; restore them anytime from **Archive**.
-- **Preferences**:
-  - Toggle **Light / Dark** theme.
-  - Set your **Weekly Checklist Reset Day** (Monday–Sunday).
-  - Toggle **Incomplete Daily Task Reminders**, **Window Transparency**, **Start Minimized**, **Launch at Login**, and **X11 / Wayland** strategy.
-  - Click **Export JSON** to download a full local backup, or **Import JSON** to restore one.
+- **`src-tauri/`** — Native Rust + Tauri 2.x backend
+  - `src/main.rs` — Tauri 2 entry point, IPC command handlers, global shortcut (`Ctrl+Alt+N`), autostart, notifications, and multi-window startup restoration
+  - `src/windows.rs` — Independent floating sticky note window spawning (`WebviewWindowBuilder`), native position/size persistence on move/resize, hide-on-close, always-on-top, shade/minimize, and X11/Wayland session awareness
+  - `src/db.rs` & `migrations/001_init.sql` — Local SQLite database (`~/.local/share/smart-sticky-notes/notes.db`) storing notes, window geometry, tasks, period-keyed completion history, and preferences
+  - `src/recurrence.rs` — Timezone-safe local-date period key engine (`daily:YYYY-MM-DD`, `weekly:YYYY-MM-DD`, `monthly:YYYY-MM`)
+  - `src/tray.rs` — Native Linux system tray menu (`New Sticky Note`, `New Daily Checklist`, `Show All Notes`, `Hide All Notes`, `Open Notes Manager`, `Quit`)
+  - `capabilities/default.json` — Tauri 2 ACL permissions for `main` and `sticky-*` windows
+- **Frontend (rendered inside Tauri's native WebView — pure HTML5, CSS3, Vanilla JS)**
+  - `index.html` + `src/js/manager.js` — Compact native Notes Manager window (overview, progress rings, search, history, archive, settings)
+  - `note.html` + `src/js/note-window.js` — Independent floating desktop Sticky Note window (plain text or interactive Daily/Weekly/Monthly checklist with drag-and-drop tasks)
+  - `src/js/api.js` — Tauri 2 IPC & cross-window event bridge
+  - `src/js/recurrence.js` — Local-date recurrence helpers
+  - `src/styles/` — Pure CSS3 stylesheets (`base.css`, `manager.css`, `note.css`) with Light & Dark themes and 6 paper palettes
 
 ---
 
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-| :--- | :--- |
-| `Alt + N` | Create a new sticky note |
-| `Alt + C` | Create a new recurring checklist |
-| `Alt + D` | Switch to Floating Desktop view |
-| `Ctrl + K` | Focus search bar |
-
----
-
-## Running Locally (Web Preview)
-
-```bash
-npm install
-npm run dev
-```
-
-Open `http://localhost:3000` in your browser.
-
----
-
-## Building the Native Linux Desktop App (Tauri + Rust + SQLite)
-
-### Prerequisites on Linux
+## Linux Prerequisites
 
 1. **Node.js** (v20+) and **Rust** (`rustup` / `cargo`).
-2. **Tauri CLI**:
-   ```bash
-   cargo install tauri-cli --version "^2"
-   ```
-3. **Linux system libraries**:
+2. **Linux WebKitGTK & System Tray Libraries**:
    - **Ubuntu / Debian**:
      ```bash
      sudo apt update
@@ -101,25 +45,40 @@ Open `http://localhost:3000` in your browser.
        appmenu-gtk-module libappindicator-gtk3 librsvg xdotool
      ```
 
-### Development Mode
+---
+
+## Running & Building on Linux
+
+### 1. Install Dependencies
 
 ```bash
 npm install
-cargo tauri dev
 ```
 
-### Production Linux Packages (`.deb` & `.AppImage`)
+### 2. Launch in Development Mode (Native Desktop Windows)
 
 ```bash
-cargo tauri build --bundles deb,appimage
+npm run tauri dev
 ```
 
-Generated installers will be placed under `src-tauri/target/release/bundle/`.
+This launches the native **Smart Sticky Notes** manager window, places an icon in your Linux system tray, registers `Ctrl+Alt+N` globally, and spawns your saved sticky notes directly on your Linux desktop.
 
-### Local SQLite Database Location
+### 3. Build Distributable Linux Packages (`.deb` and `.AppImage`)
 
-When running as a native Linux app, all notes, tasks, window geometries, preferences, and completion history are stored offline in:
-
-```text
-~/.local/share/smart-sticky-notes/notes.db
+```bash
+npm run tauri build
 ```
+
+Generated Linux installers will be located in:
+- `src-tauri/target/release/bundle/deb/` (`.deb` package for Debian/Ubuntu)
+- `src-tauri/target/release/bundle/appimage/` (`.AppImage` universal Linux binary)
+
+---
+
+## Using the Desktop Application
+
+- **Floating Sticky Notes**: Drag any note by its top title bar to move it anywhere on your Linux desktop, drag edges/corners to resize, click the **Pin** button for Always-on-Top, click **Palette** to change color/opacity, click **Chevron** to shade/collapse the native window, or click **×** to hide it without deleting content.
+- **Interactive Recurring Checklists**: Directly inside any floating checklist window, check off tasks for the current local Day, Week, or Month, add tasks with optional details, edit inline, filter **All / Pending / Done**, and drag-and-drop to reorder.
+- **Automatic Resets & History**: Completion records are saved per local period key in SQLite. When a new day, week (configured reset day), or month starts, tasks automatically reset while all past periods stay browsable under **History** in the Manager window.
+- **System Tray & Global Shortcut**: Press `Ctrl+Alt+N` anywhere on your desktop to spawn a new floating sticky note, or use the system tray icon to show/hide all notes, create a note/checklist, open the Manager window, or quit cleanly.
+- **Offline SQLite Database**: Stored at `~/.local/share/smart-sticky-notes/notes.db`. Full JSON backup export and import are available in **Settings**.

@@ -1,4 +1,4 @@
--- Smart Sticky Notes SQLite Schema (Local Offline Storage)
+PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS notes (
@@ -7,20 +7,17 @@ CREATE TABLE IF NOT EXISTS notes (
     kind TEXT NOT NULL CHECK (kind IN ('text', 'checklist')),
     content TEXT NOT NULL DEFAULT '',
     recurrence TEXT CHECK (recurrence IN ('daily', 'weekly', 'monthly') OR recurrence IS NULL),
-    color TEXT NOT NULL DEFAULT 'paper',
-    icon TEXT NOT NULL DEFAULT 'check-square',
+    color TEXT NOT NULL DEFAULT 'butter',
     pinned INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
-    x INTEGER NOT NULL DEFAULT 48,
-    y INTEGER NOT NULL DEFAULT 48,
-    width INTEGER NOT NULL DEFAULT 330,
-    height INTEGER NOT NULL DEFAULT 375,
-    z_index INTEGER NOT NULL DEFAULT 10,
-    is_floating INTEGER NOT NULL DEFAULT 1,
-    is_minimized INTEGER NOT NULL DEFAULT 0,
+    x INTEGER NOT NULL DEFAULT 100,
+    y INTEGER NOT NULL DEFAULT 100,
+    width INTEGER NOT NULL DEFAULT 320,
+    height INTEGER NOT NULL DEFAULT 380,
+    is_shaded INTEGER NOT NULL DEFAULT 0,
     is_hidden INTEGER NOT NULL DEFAULT 0,
     always_on_top INTEGER NOT NULL DEFAULT 0,
-    opacity REAL NOT NULL DEFAULT 0.96,
+    opacity REAL NOT NULL DEFAULT 0.97,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -34,7 +31,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_tasks_note_pos ON tasks(note_id, position);
+CREATE INDEX IF NOT EXISTS idx_tasks_note_position ON tasks(note_id, position);
 
 CREATE TABLE IF NOT EXISTS task_completions (
     id TEXT PRIMARY KEY,
@@ -47,7 +44,7 @@ CREATE TABLE IF NOT EXISTS task_completions (
     UNIQUE(task_id, period_key)
 );
 
-CREATE INDEX IF NOT EXISTS idx_completions_period ON task_completions(recurrence, period_key);
+CREATE INDEX IF NOT EXISTS idx_completions_recurrence_period ON task_completions(recurrence, period_key);
 CREATE INDEX IF NOT EXISTS idx_completions_note_period ON task_completions(note_id, period_key);
 
 CREATE TABLE IF NOT EXISTS preferences (

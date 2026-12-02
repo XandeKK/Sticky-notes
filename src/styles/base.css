@@ -1,0 +1,270 @@
+/* Smart Sticky Notes - Shared CSS3 Design Tokens & Base Styles */
+
+:root {
+  --font-sans: "Cantarell", "Noto Sans", "Ubuntu", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+
+  --bg-window: #f6f7f9;
+  --bg-surface: #ffffff;
+  --bg-subtle: #eef0f4;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --border-hairline: #dfe3ea;
+  --border-strong: #cbd2dd;
+  --text-primary: #141821;
+  --text-secondary: #535d6e;
+  --text-muted: #7c8596;
+  --accent: #181c26;
+  --accent-fg: #ffffff;
+  --danger: #dc2626;
+  --danger-bg: rgba(220, 38, 38, 0.09);
+  --success: #16a34a;
+
+  /* Sticky note paper themes (light) */
+  --note-paper-bg: #ffffff;
+  --note-paper-head: #f6f7f9;
+  --note-paper-border: #dde1e8;
+  --note-paper-bar: #1f2937;
+
+  --note-butter-bg: #fffdf0;
+  --note-butter-head: #fdf5cc;
+  --note-butter-border: #eadb96;
+  --note-butter-bar: #b45309;
+
+  --note-sage-bg: #f3faf5;
+  --note-sage-head: #e4f3e9;
+  --note-sage-border: #c1dfc9;
+  --note-sage-bar: #15803d;
+
+  --note-sky-bg: #f2f8fe;
+  --note-sky-head: #e3effc;
+  --note-sky-border: #bed6f4;
+  --note-sky-bar: #1d4ed8;
+
+  --note-rose-bg: #fdf5f6;
+  --note-rose-head: #f9e6ea;
+  --note-rose-border: #eec5ce;
+  --note-rose-bar: #be123c;
+
+  --note-lavender-bg: #f7f4fd;
+  --note-lavender-head: #ede8fa;
+  --note-lavender-border: #d5cbf2;
+  --note-lavender-bar: #6d28d9;
+}
+
+:root[data-theme="dark"] {
+  --bg-window: #12151c;
+  --bg-surface: #1a1f29;
+  --bg-subtle: #222836;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --border-hairline: #283040;
+  --border-strong: #374155;
+  --text-primary: #f1f3f7;
+  --text-secondary: #a4aec0;
+  --text-muted: #768196;
+  --accent: #f1f3f7;
+  --accent-fg: #11141b;
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.14);
+  --success: #4ade80;
+
+  /* Sticky note paper themes (dark) */
+  --note-paper-bg: #1b202b;
+  --note-paper-head: #222836;
+  --note-paper-border: #2e3647;
+  --note-paper-bar: #e2e8f0;
+
+  --note-butter-bg: #262216;
+  --note-butter-head: #312c1c;
+  --note-butter-border: #473f25;
+  --note-butter-bar: #fbbf24;
+
+  --note-sage-bg: #15231c;
+  --note-sage-head: #1c2e25;
+  --note-sage-border: #284235;
+  --note-sage-bar: #4ade80;
+
+  --note-sky-bg: #141e2c;
+  --note-sky-head: #1b283b;
+  --note-sky-border: #273b57;
+  --note-sky-bar: #60a5fa;
+
+  --note-rose-bg: #27181d;
+  --note-rose-head: #332027;
+  --note-rose-border: #4b2d38;
+  --note-rose-bar: #fb7185;
+
+  --note-lavender-bg: #1d192b;
+  --note-lavender-head: #262138;
+  --note-lavender-border: #383052;
+  --note-lavender-bar: #a78bfa;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 1px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.btn-primary:hover {
+  opacity: 0.9;
+}
+
+.btn-secondary {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+}
+
+.btn-secondary:hover {
+  background: var(--bg-subtle);
+}
+
+.btn-ghost {
+  color: var(--text-secondary);
+}
+
+.btn-ghost:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.btn-danger {
+  color: var(--danger);
+}
+
+.btn-danger:hover {
+  background: var(--danger-bg);
+}
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.icon-btn.active {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.swatch-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.22);
+  padding: 0;
+  transition: transform 120ms ease;
+}
+
+.swatch:hover {
+  transform: scale(1.1);
+}
+
+.swatch.selected {
+  box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--text-primary);
+}
+
+.swatch[data-color="paper"] { background: #e5e7eb; }
+.swatch[data-color="butter"] { background: #fde68a; }
+.swatch[data-color="sage"] { background: #bbf7d0; }
+.swatch[data-color="sky"] { background: #bfdbfe; }
+.swatch[data-color="rose"] { background: #fecdd3; }
+.swatch[data-color="lavender"] { background: #ddd6fe; }
+
+/* Subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

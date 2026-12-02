@@ -6,24 +6,119 @@
     <title>Smart Sticky Notes</title>
     <meta
       name="description"
-      content="A lightweight, minimalist Linux desktop sticky notes and recurring checklist application for tracking daily, weekly, and monthly tasks with full local history."
+      content="Native Linux desktop sticky notes application with independent floating windows and daily, weekly, and monthly recurring checklists."
     />
     <meta property="og:title" content="Smart Sticky Notes" />
     <meta
       property="og:description"
-      content="Organize thoughts with floating sticky notes and manage recurring daily, weekly, and monthly checklists with automatic local-date history."
+      content="Native Linux desktop sticky notes application with independent floating windows and recurring checklists."
     />
-    <meta property="og:type" content="website" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
-      rel="stylesheet"
-    />
+    <link rel="stylesheet" href="/src/styles/base.css" />
+    <link rel="stylesheet" href="/src/styles/manager.css" />
   </head>
-  <body class="bg-[#F7F8FA] text-[#111827] dark:bg-[#0C0F14] dark:text-[#F3F4F6] antialiased selection:bg-blue-500/20">
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+  <body class="manager-body">
+    <header class="manager-header">
+      <div class="manager-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z" />
+            <path d="M15 3v4a2 2 0 0 0 2 2h4" />
+          </svg>
+        </div>
+        <h1 class="manager-title">Smart Sticky Notes</h1>
+      </div>
+
+      <div class="header-actions">
+        <button id="btn-new-note" type="button" class="btn btn-secondary">New Note</button>
+        <button id="btn-new-checklist" type="button" class="btn btn-primary">New Checklist</button>
+      </div>
+    </header>
+
+    <nav class="manager-tabs" aria-label="Manager sections">
+      <div class="tab-group">
+        <button type="button" class="tab-btn active" data-tab="notes">Notes</button>
+        <button type="button" class="tab-btn" data-tab="history">History</button>
+        <button type="button" class="tab-btn" data-tab="archive">Archive</button>
+        <button type="button" class="tab-btn" data-tab="settings">Settings</button>
+      </div>
+      <div class="desktop-quick-actions">
+        <button id="btn-show-all" type="button" class="text-action" title="Show all floating notes on desktop">Show All</button>
+        <button id="btn-hide-all" type="button" class="text-action" title="Hide all floating notes from desktop">Hide All</button>
+      </div>
+    </nav>
+
+    <main id="manager-main" class="manager-main"></main>
+
+    <!-- Create Note / Recurring Checklist Modal -->
+    <div id="create-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="modal-title">New Recurring Checklist</h2>
+          <button id="modal-close" type="button" class="icon-btn" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <form id="create-form" class="modal-form">
+          <div class="segmented" id="kind-switch">
+            <button type="button" class="seg-opt active" data-kind="checklist">Interactive Checklist</button>
+            <button type="button" class="seg-opt" data-kind="text">Plain Sticky Note</button>
+          </div>
+
+          <div class="field">
+            <label for="input-title">Title</label>
+            <input id="input-title" class="text-input" type="text" required placeholder="e.g., Daily Essentials" />
+          </div>
+
+          <div class="field" id="recurrence-field">
+            <label>Recurrence</label>
+            <div class="segmented three" id="recurrence-switch">
+              <button type="button" class="seg-opt active" data-rec="daily">Daily</button>
+              <button type="button" class="seg-opt" data-rec="weekly">Weekly</button>
+              <button type="button" class="seg-opt" data-rec="monthly">Monthly</button>
+            </div>
+          </div>
+
+          <div class="field" id="tasks-field">
+            <label for="input-tasks">Initial tasks (optional, one per line)</label>
+            <textarea id="input-tasks" class="text-area" placeholder="Review priorities&#10;Deep work block&#10;Check backups"></textarea>
+          </div>
+
+          <div class="field" id="content-field" style="display: none;">
+            <label for="input-content">Note text</label>
+            <textarea id="input-content" class="text-area" placeholder="Write your note..."></textarea>
+          </div>
+
+          <div class="field">
+            <label>Note color</label>
+            <div class="swatch-row" id="modal-swatches">
+              <button type="button" class="swatch" data-color="paper" aria-label="Paper"></button>
+              <button type="button" class="swatch selected" data-color="butter" aria-label="Butter"></button>
+              <button type="button" class="swatch" data-color="sage" aria-label="Sage"></button>
+              <button type="button" class="swatch" data-color="sky" aria-label="Sky"></button>
+              <button type="button" class="swatch" data-color="rose" aria-label="Blush"></button>
+              <button type="button" class="swatch" data-color="lavender" aria-label="Mist"></button>
+            </div>
+          </div>
+
+          <div class="checkbox-row">
+            <label><input id="input-pinned" type="checkbox" /> Pin in manager</label>
+            <label><input id="input-ontop" type="checkbox" /> Always on top</label>
+          </div>
+
+          <div class="modal-foot">
+            <button id="modal-cancel" type="button" class="btn btn-ghost">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="modal-submit">Create & Open on Desktop</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <input id="import-file-input" type="file" accept="application/json,.json" style="display: none;" />
+
+    <script type="module" src="/src/js/manager.js"></script>
   </body>
 </html>

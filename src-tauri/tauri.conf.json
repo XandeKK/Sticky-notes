@@ -15,25 +15,39 @@
       {
         "label": "main",
         "title": "Smart Sticky Notes",
-        "width": 1180,
-        "height": 760,
-        "minWidth": 720,
+        "url": "index.html",
+        "width": 540,
+        "height": 700,
+        "minWidth": 420,
         "minHeight": 520,
         "resizable": true,
         "decorations": true,
-        "transparent": false
+        "transparent": false,
+        "center": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["deb", "appimage"],
+    "category": "Utility",
+    "shortDescription": "Lightweight Linux sticky notes with recurring checklists",
+    "longDescription": "Native Linux desktop sticky notes application with independent floating note windows and daily, weekly, and monthly recurring checklists stored locally in SQLite.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.png"
+    ],
     "linux": {
       "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libayatana-appindicator3-1"]
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1"
+        ]
       }
     }
   }

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sticky Note</title>
+    <link rel="stylesheet" href="/src/styles/base.css" />
+    <link rel="stylesheet" href="/src/styles/note.css" />
+  </head>
+  <body class="note-body">
+    <div id="note-shell" class="note-shell" data-color="butter">
+      <!-- Native Frameless Window Drag Bar -->
+      <header id="note-titlebar" class="note-titlebar" data-tauri-drag-region>
+        <input
+          id="note-title-input"
+          class="note-title-input"
+          type="text"
+          aria-label="Sticky note title"
+          placeholder="Untitled note"
+        />
+        <div class="window-controls">
+          <button id="btn-pin-top" type="button" class="icon-btn" title="Toggle Always on Top" aria-label="Toggle Always on Top">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 17v5" />
+              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+            </svg>
+          </button>
+          <button id="btn-style" type="button" class="icon-btn" title="Note color & opacity" aria-label="Note color and opacity">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="13.5" cy="6.5" r=".5" fill="currentColor" />
+              <circle cx="17.5" cy="10.5" r=".5" fill="currentColor" />
+              <circle cx="8.5" cy="7.5" r=".5" fill="currentColor" />
+              <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
+              <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
+            </svg>
+          </button>
+          <button id="btn-shade" type="button" class="icon-btn" title="Shade / minimize note" aria-label="Shade or expand note">
+            <svg id="shade-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m18 15-6-6-6 6" />
+            </svg>
+          </button>
+          <button id="btn-hide" type="button" class="icon-btn" title="Hide note (keeps saved)" aria-label="Hide note">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Color & Compositor Opacity Drawer -->
+      <div id="style-drawer" class="style-drawer hidden">
+        <div class="swatch-row" id="note-swatches">
+          <button type="button" class="swatch" data-color="paper" aria-label="Paper"></button>
+          <button type="button" class="swatch" data-color="butter" aria-label="Butter"></button>
+          <button type="button" class="swatch" data-color="sage" aria-label="Sage"></button>
+          <button type="button" class="swatch" data-color="sky" aria-label="Sky"></button>
+          <button type="button" class="swatch" data-color="rose" aria-label="Blush"></button>
+          <button type="button" class="swatch" data-color="lavender" aria-label="Mist"></button>
+        </div>
+        <label class="opacity-control" id="opacity-wrapper">
+          <span>Opacity</span>
+          <input id="opacity-slider" type="range" min="0.72" max="1" step="0.02" value="0.97" />
+        </label>
+      </div>
+
+      <!-- Dynamic Body (Checklist or Plain Text Note) -->
+      <div id="note-body-container" style="display: flex; flex-direction: column; flex: 1; min-height: 0;"></div>
+    </div>
+
+    <script type="module" src="/src/js/note-window.js"></script>
+  </body>
+</html>

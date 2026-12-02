@@ -1,75 +1,389 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod db;
+mod models;
 mod recurrence;
+mod tray;
 mod windows;
 
-use db::{AppDataSnapshot, Database};
-use std::sync::Mutex;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, State};
+use db::Database;
+use models::{
+    AppDataPayload, AppPreferences, BackupSnapshot, CreateNoteInput, CreateTaskInput, StickyNote,
+    SystemInfo, TaskItem, UpdateNoteInput, UpdateTaskInput,
+};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
 
 struct AppState {
-    db: Mutex<Database>,
+    db: Arc<Mutex<Database>>,
 }
 
 #[tauri::command]
-fn load_snapshot(state: State<'_, AppState>) -> Result<Option<AppDataSnapshot>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.load_snapshot().map_err(|e| e.to_string())
+fn get_all_data(state: State<'_, AppState>) -> Result<AppDataPayload, String> {
+    let guard = state.db.lock().map_err(|e| e.to_string())?;
+    guard.get_all_data().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn save_snapshot(state: State<'_, AppState>, snapshot: AppDataSnapshot) -> Result<(), String> {
-    let mut db = state.db.lock().map_err(|e| e.to_string())?;
-    db.save_snapshot(&snapshot).map_err(|e| e.to_string())
+fn get_note(state: State<'_, AppState>, note_id: String) -> Result<Option<StickyNote>, String> {
+    let guard = state.db.lock().map_err(|e| e.to_string())?;
+    guard.get_note(&note_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn manage_note_window(app: AppHandle, note_id: String, action: String) -> Result<(), String> {
-    windows::manage_floating_note_window(&app, &note_id, &action)
+fn create_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: CreateNoteInput,
+    open_window: Option<bool>,
+) -> Result<StickyNote, String> {
+    let created = {
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.create_note(input).map_err(|e| e.to_string())?
+    };
+    if open_window.unwrap_or(true) {
+        let _ = windows::open_note_window(&app, &state.db, &created);
+    }
+    let _ = app.emit("notes-changed", ());
+    Ok(created)
 }
 
 #[tauri::command]
-fn get_local_period_key(recurrence_kind: String, weekly_reset_day: u32) -> String {
-    recurrence::current_period_key(&recurrence_kind, weekly_reset_day)
+fn update_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateNoteInput,
+) -> Result<Option<StickyNote>, String> {
+    let archived_now = input.archived == Some(true);
+    let note_id = input.id.clone();
+    let updated = {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.update_note(input).map_err(|e| e.to_string())?
+    };
+    if archived_now {
+        let _ = windows::hide_note_window(&app, &state.db, &note_id);
+    }
+    let _ = app.emit("notes-changed", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+fn delete_note(app: AppHandle, state: State<'_, AppState>, note_id: String) -> Result<(), String> {
+    windows::close_note_window_permanently(&app, &note_id);
+    {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.delete_note(&note_id).map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("notes-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn create_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: CreateTaskInput,
+) -> Result<TaskItem, String> {
+    let task = {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.create_task(input).map_err(|e| e.to_string())?
+    };
+    let _ = app.emit("notes-changed", ());
+    Ok(task)
+}
+
+#[tauri::command]
+fn update_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateTaskInput,
+) -> Result<(), String> {
+    {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.update_task(input).map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("notes-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_task(app: AppHandle, state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.delete_task(&task_id).map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("notes-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn reorder_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    ordered_ids: Vec<String>,
+) -> Result<(), String> {
+    {
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard
+            .reorder_tasks(&note_id, &ordered_ids)
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("notes-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_task_completion(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    task_id: String,
+    period_key: String,
+) -> Result<bool, String> {
+    let completed = {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard
+            .toggle_task_completion(&note_id, &task_id, &period_key)
+            .map_err(|e| e.to_string())?
+    };
+    let _ = app.emit("notes-changed", ());
+    Ok(completed)
+}
+
+#[tauri::command]
+fn open_note_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<(), String> {
+    let note = {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.get_note(&note_id).map_err(|e| e.to_string())?
+    };
+    if let Some(n) = note {
+        windows::open_note_window(&app, &state.db, &n)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_note_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<(), String> {
+    windows::hide_note_window(&app, &state.db, &note_id)
+}
+
+#[tauri::command]
+fn show_all_note_windows(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    windows::show_all_note_windows(&app, &state.db)
+}
+
+#[tauri::command]
+fn hide_all_note_windows(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    windows::hide_all_note_windows(&app, &state.db)
+}
+
+#[tauri::command]
+fn toggle_note_always_on_top(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<bool, String> {
+    windows::toggle_note_always_on_top(&app, &state.db, &note_id)
+}
+
+#[tauri::command]
+fn set_note_shaded(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    shaded: bool,
+) -> Result<(), String> {
+    windows::set_note_shaded(&app, &state.db, &note_id, shaded)
+}
+
+#[tauri::command]
+fn update_preferences(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    preferences: AppPreferences,
+) -> Result<(), String> {
+    {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard
+            .save_preferences(&preferences)
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Apply Linux XDG autostart setting
+    let autolaunch = app.autolaunch();
+    if preferences.launch_at_login {
+        let _ = autolaunch.enable();
+    } else {
+        let _ = autolaunch.disable();
+    }
+
+    let _ = app.emit("preferences-changed", &preferences);
+    let _ = app.emit("notes-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn export_backup(state: State<'_, AppState>) -> Result<BackupSnapshot, String> {
+    let guard = state.db.lock().map_err(|e| e.to_string())?;
+    guard.export_backup().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    backup: BackupSnapshot,
+) -> Result<(), String> {
+    {
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.import_backup(backup).map_err(|e| e.to_string())?;
+    }
+    windows::restore_startup_windows(&app, &state.db);
+    let _ = app.emit("notes-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn get_system_info(state: State<'_, AppState>) -> Result<SystemInfo, String> {
+    let guard = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(windows::collect_system_info(guard.db_path_string()))
+}
+
+#[tauri::command]
+fn send_daily_reminder(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
+    let (pending, enabled) = {
+        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        let prefs = guard.get_preferences().map_err(|e| e.to_string())?;
+        let period_key = recurrence::current_period_key("daily", prefs.weekly_reset_day);
+        let pending = guard
+            .count_pending_daily_tasks(&period_key)
+            .map_err(|e| e.to_string())?;
+        (pending, prefs.enable_notifications)
+    };
+    if enabled && pending > 0 {
+        let body = format!(
+            "You have {} incomplete daily {} remaining today.",
+            pending,
+            if pending == 1 { "task" } else { "tasks" }
+        );
+        let _ = app
+            .notification()
+            .builder()
+            .title("Smart Sticky Notes")
+            .body(body)
+            .show();
+    }
+    Ok(pending)
 }
 
 fn main() {
-    let database = Database::open_default().expect("failed to initialize local SQLite database");
+    let database =
+        Arc::new(Mutex::new(Database::open_default().expect("failed to open SQLite database")));
+    let db_for_shortcut = Arc::clone(&database);
+    let db_for_setup = Arc::clone(&database);
 
     tauri::Builder::default()
-        .manage(AppState {
-            db: Mutex::new(database),
-        })
-        .setup(|app| {
-            let show_item = MenuItem::with_id(app, "show", "Open Dashboard", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
-
-            let _tray = TrayIconBuilder::new()
-                .menu(&tray_menu)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
+        .manage(AppState { db: database })
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        if let Ok(mut guard) = db_for_shortcut.lock() {
+                            if let Ok(created) = guard.create_note(CreateNoteInput {
+                                title: "Quick Note".to_string(),
+                                kind: "text".to_string(),
+                                content: Some(String::new()),
+                                recurrence: None,
+                                color: Some("butter".to_string()),
+                                pinned: Some(false),
+                                always_on_top: None,
+                                initial_tasks: None,
+                            }) {
+                                drop(guard);
+                                let _ = windows::open_note_window(app, &db_for_shortcut, &created);
+                                let _ = app.emit("notes-changed", ());
+                            }
                         }
                     }
-                    "quit" => app.exit(0),
-                    _ => {}
                 })
-                .build(app)?;
+                .build(),
+        )
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // 1. Setup Linux system tray
+            let _ = tray::setup_system_tray(&handle, Arc::clone(&db_for_setup));
+
+            // 2. Register global keyboard shortcut (Ctrl+Alt+N) to spawn a floating note
+            let _ = handle.global_shortcut().register("Control+Alt+N");
+
+            // 3. Honor startMinimized / --minimized flag for the Manager window
+            let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
+            let prefs = db_for_setup
+                .lock()
+                .ok()
+                .and_then(|g| g.get_preferences().ok())
+                .unwrap_or_default();
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                if start_minimized_arg || prefs.start_minimized {
+                    let _ = main_win.hide();
+                }
+
+                // Closing the Manager window hides it to the system tray so floating notes stay alive
+                let main_clone = main_win.clone();
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = main_clone.hide();
+                    }
+                });
+            }
+
+            // 4. Spawn all saved visible floating sticky notes directly on the Linux desktop
+            windows::restore_startup_windows(&handle, &db_for_setup);
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            load_snapshot,
-            save_snapshot,
-            manage_note_window,
-            get_local_period_key
+            get_all_data,
+            get_note,
+            create_note,
+            update_note,
+            delete_note,
+            create_task,
+            update_task,
+            delete_task,
+            reorder_tasks,
+            toggle_task_completion,
+            open_note_window,
+            hide_note_window,
+            show_all_note_windows,
+            hide_all_note_windows,
+            toggle_note_always_on_top,
+            set_note_shaded,
+            update_preferences,
+            export_backup,
+            import_backup,
+            get_system_info,
+            send_daily_reminder
         ])
         .run(tauri::generate_context!())
         .expect("error while running Smart Sticky Notes");
