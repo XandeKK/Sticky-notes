@@ -3,6 +3,7 @@
 mod db;
 mod linux_wm;
 mod models;
+mod plasma_wayland;
 mod recurrence;
 mod tray;
 mod windows;
@@ -362,6 +363,9 @@ fn main() {
         )
         .setup(move |app| {
             let handle = app.handle().clone();
+
+            // 0. Log Wayland vs. X11 session diagnostics and Plasma Shell protocol policy
+            linux_wm::log_session_environment();
 
             // 1. Setup Linux system tray (independent lifecycle even when main window is hidden)
             let _ = tray::setup_system_tray(&handle, Arc::clone(&db_for_setup));

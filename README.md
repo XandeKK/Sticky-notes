@@ -10,7 +10,8 @@ Each sticky note runs as an independent, frameless floating desktop widget, pair
 
 - **`src-tauri/`** — Native Rust + Tauri 2.x backend
   - `src/main.rs` — Tauri 2 entry point, IPC command handlers, global shortcut (`Ctrl+Alt+N`), XDG autostart, native notifications, and independent startup restoration for the sidebar and floating notes
-  - `src/linux_wm.rs` — Native Linux GTK3 / GDK / X11 EWMH window-type and switcher-exclusion hints (`UTILITY`, `DOCK`, `SKIP_TASKBAR`, `SKIP_PAGER`, `STICKY`) applied prior to window mapping
+  - `src/plasma_wayland.rs` — Native KDE Plasma Wayland client implementing `org_kde_plasma_shell` / `org_kde_plasma_surface` (`set_skip_taskbar(1)` and `set_skip_switcher(1)`) directly on each mapped sticky note and sidebar `wl_surface` using `wayland-client` + `wayland-protocols-plasma` + `raw-window-handle`
+  - `src/linux_wm.rs` — Wayland vs. X11 window management dispatcher: attaches GTK3 Wayland `map`/`unmap`/`destroy` lifecycle hooks to `plasma_wayland` on Wayland (zero X11-only calls on Wayland), and applies EWMH `UTILITY`/`DOCK` + `SKIP_TASKBAR` + `SKIP_PAGER` hints on X11
   - `src/windows.rs` — Independent window lifecycles for the **Desktop Sidebar** (`sidebar`), **Floating Sticky Notes** (`sticky-*`), and **Manager Window** (`main`), with native monitor-edge positioning, smooth hover resize, position/dimension persistence, and single-instance note focus
   - `src/db.rs` & `migrations/001_init.sql` — Local SQLite database (`~/.local/share/smart-sticky-notes/notes.db`) storing notes, window geometry, tasks, period-keyed completion history, and preferences
   - `src/recurrence.rs` — Timezone-safe local-date period key engine (`daily:YYYY-MM-DD`, `weekly:YYYY-MM-DD`, `monthly:YYYY-MM`)
@@ -35,21 +36,23 @@ Each sticky note runs as an independent, frameless floating desktop widget, pair
 
 ---
 
-## Linux ALT+TAB Exclusion (X11 vs. Wayland)
+## Linux Taskbar & ALT+TAB Behavior (KDE Plasma Wayland & X11)
 
-Sticky notes and the Desktop Edge Sidebar are configured in `src-tauri/src/linux_wm.rs` **before window mapping** so they behave like desktop widgets rather than regular application windows, while keeping the Main Manager window accessible in normal application switching:
+Smart Sticky Notes detects **Wayland vs. X11** at runtime and applies native window management per window role without relying on manual Window Rules or external shell scripts:
 
-- **X11 (GNOME X11, KDE Plasma X11, XFCE, Cinnamon, MATE)**:
-  - **Sticky Notes (`sticky-*`)**: `_NET_WM_WINDOW_TYPE_UTILITY` + `_NET_WM_STATE_SKIP_TASKBAR` + `_NET_WM_STATE_SKIP_PAGER` (excluded from ALT+TAB and taskbar while remaining draggable, resizable, keyboard-focusable for typing, and independently supporting Always-on-Top).
-  - **Desktop Sidebar (`sidebar`)**: `_NET_WM_WINDOW_TYPE_DOCK` + `_NET_WM_STATE_SKIP_TASKBAR` + `_NET_WM_STATE_SKIP_PAGER` + `_NET_WM_STATE_STICKY` (excluded from ALT+TAB/taskbar/overview and present across all workspaces).
-- **Wayland (GNOME Wayland & KDE Plasma Wayland)**:
-  - GTK skip-taskbar, skip-pager, utility/dock hints, and window roles (`smart-sticky-note`, `smart-sticky-sidebar`) are applied.
-  - Because Wayland's `xdg-shell` protocol intentionally restricts client applications from controlling global edge coordinates or overriding compositor ALT+TAB switchers (especially on GNOME Mutter, which does not implement `wlr-layer-shell`), you have two practical options if your Wayland compositor still shows sticky notes in ALT+TAB:
-    1. **Launch via XWayland** for full EWMH ALT+TAB exclusion and exact screen-edge anchoring:
-       ```bash
-       GDK_BACKEND=x11 smart-sticky-notes
-       ```
-    2. **KDE Plasma Wayland Window Rule**: In *System Settings → Window Management → Window Rules*, add a rule matching window class `smart-sticky-notes` and window title/role (`smart-sticky-note` / `smart-sticky-sidebar`), then set **Skip switcher = Force Yes** and **Skip taskbar = Force Yes**.
+- **KDE Plasma 6.8+ Wayland (Native `org_kde_plasma_shell` protocol)**:
+  - No manual KWin Window Rules required.
+  - Uses `wayland-client` (in guest mode on GTK's `wl_display` with an isolated event queue) and `wayland-protocols-plasma` to bind `org_kde_plasma_shell` and associate each mapped window's real `wl_surface` (`raw-window-handle`) with an `org_kde_plasma_surface`.
+  - **Sticky Notes (`sticky-*`)**: `set_skip_taskbar(1)` + `set_skip_switcher(1)` (hidden from taskbar and ALT+TAB; automatically re-bound whenever GTK3 recreates a `wl_surface` on hide/show).
+  - **Desktop Sidebar (`sidebar`)**: `set_skip_taskbar(1)` + `set_skip_switcher(1)` (hidden from taskbar and ALT+TAB).
+  - **Main Manager Window (`main`)**: untouched — keeps normal KDE taskbar and ALT+TAB behavior.
+  - **Diagnostic logs**: Run from a terminal (e.g., `npm run tauri dev` or `smart-sticky-notes`) to view `[plasma-wayland]` logs confirming Wayland detection, `org_kde_plasma_shell` availability, negotiated protocol version, `wl_surface` association, and `set_skip_taskbar(1)` / `set_skip_switcher(1)` acknowledgments.
+- **X11 (KDE Plasma X11, GNOME X11, XFCE, Cinnamon, MATE)**:
+  - **Sticky Notes (`sticky-*`)**: `_NET_WM_WINDOW_TYPE_UTILITY` + `_NET_WM_STATE_SKIP_TASKBAR` + `_NET_WM_STATE_SKIP_PAGER`.
+  - **Desktop Sidebar (`sidebar`)**: `_NET_WM_WINDOW_TYPE_DOCK` + `_NET_WM_STATE_SKIP_TASKBAR` + `_NET_WM_STATE_SKIP_PAGER` + `_NET_WM_STATE_STICKY`.
+  - **Main Manager Window (`main`)**: normal taskbar and ALT+TAB behavior.
+- **Other Wayland compositors without `org_kde_plasma_shell` (e.g., GNOME Mutter)**:
+  - Gracefully logs that `org_kde_plasma_shell` is not advertised without crashing. You can optionally launch via XWayland (`GDK_BACKEND=x11 smart-sticky-notes`) if your compositor does not expose `org_kde_plasma_shell`.
 
 ---
 

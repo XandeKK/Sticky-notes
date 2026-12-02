@@ -23,6 +23,9 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 gdk = "0.18"
+raw-window-handle = "0.6"
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 [profile.release]
 panic = "abort"

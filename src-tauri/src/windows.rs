@@ -1,9 +1,10 @@
 use crate::db::Database;
 use crate::linux_wm::{
-    configure_sidebar_window, configure_sticky_note_window, describe_alt_tab_behavior,
-    is_wayland_session, reinforce_skip_switcher_post_show,
+    cleanup_window_surface, configure_sidebar_window, configure_sticky_note_window,
+    describe_alt_tab_behavior, is_wayland_session, reinforce_skip_switcher_post_show,
 };
 use crate::models::{AppPreferences, StickyNote, SystemInfo};
+use crate::plasma_wayland::PlasmaWindowRole;
 use std::env;
 use std::sync::{Arc, Mutex};
 use tauri::{
@@ -112,35 +113,40 @@ pub fn open_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result
 
     if let Some(existing) = app.get_webview_window(SIDEBAR_LABEL) {
         let _ = existing.show();
-        reinforce_skip_switcher_post_show(&existing);
+        reinforce_skip_switcher_post_show(&existing, PlasmaWindowRole::Sidebar);
         apply_sidebar_geometry(&existing, &prefs, target_width);
         let _ = app.emit("sidebar-state-changed", expanded);
         return Ok(());
     }
 
     let url = WebviewUrl::App("sidebar.html".into());
-    let builder = WebviewWindowBuilder::new(app, SIDEBAR_LABEL, url)
+    let mut builder = WebviewWindowBuilder::new(app, SIDEBAR_LABEL, url)
         .title("Smart Sticky Notes Sidebar")
         .inner_size(target_width, SIDEBAR_DEFAULT_HEIGHT)
         .min_inner_size(SIDEBAR_COLLAPSED_WIDTH, 260.0)
         .resizable(false)
         .decorations(false)
         .transparent(true)
-        .skip_taskbar(true)
         .always_on_top(true)
         .focused(false)
         .visible(false);
 
+    // On X11, use Tauri's skip_taskbar + EWMH DOCK hints; on Wayland, native
+    // `org_kde_plasma_shell` handles both `set_skip_taskbar(1)` and `set_skip_switcher(1)`.
+    if !is_wayland_session() {
+        builder = builder.skip_taskbar(true);
+    }
+
     let window = builder.build().map_err(|e| e.to_string())?;
 
-    // Apply native Linux DOCK + SKIP_TASKBAR + SKIP_PAGER + STICKY hints BEFORE mapping
+    // Configure native Wayland org_kde_plasma_shell hooks (or X11 DOCK/EWMH hints before map)
     configure_sidebar_window(&window);
 
     // Anchor flush to the right or left desktop edge on X11
     apply_sidebar_geometry(&window, &prefs, target_width);
 
     let _ = window.show();
-    reinforce_skip_switcher_post_show(&window);
+    reinforce_skip_switcher_post_show(&window, PlasmaWindowRole::Sidebar);
 
     // Closing the sidebar hides it without closing any notes or quitting the app
     let win_clone = window.clone();
@@ -241,7 +247,7 @@ pub fn apply_sidebar_preferences(app: &AppHandle, db: &Arc<Mutex<Database>>) -> 
         };
         apply_sidebar_geometry(&win, &prefs, target_width);
         let _ = win.show();
-        reinforce_skip_switcher_post_show(&win);
+        reinforce_skip_switcher_post_show(&win, PlasmaWindowRole::Sidebar);
     } else {
         open_sidebar_window(app, db)?;
     }
@@ -266,7 +272,7 @@ pub fn open_note_window(
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
         let _ = existing.show();
-        reinforce_skip_switcher_post_show(&existing);
+        reinforce_skip_switcher_post_show(&existing, PlasmaWindowRole::StickyNote);
         let _ = existing.set_always_on_top(note.always_on_top);
         let _ = existing.set_focus();
         let _ = app.emit("notes-changed", ());
@@ -287,22 +293,25 @@ pub fn open_note_window(
         .resizable(true)
         .decorations(false)
         .transparent(true)
-        .skip_taskbar(true)
         .always_on_top(note.always_on_top)
         .visible(false);
 
-    // X11 supports exact absolute screen coordinates; Wayland delegates placement to the compositor.
+    // X11 supports exact absolute screen coordinates & EWMH skip_taskbar;
+    // Wayland delegates placement to the compositor and applies `org_kde_plasma_shell`
+    // (`set_skip_taskbar(1)` + `set_skip_switcher(1)`) once the `wl_surface` maps.
     if !is_wayland_session() {
-        builder = builder.position(note.x.max(0) as f64, note.y.max(0) as f64);
+        builder = builder
+            .skip_taskbar(true)
+            .position(note.x.max(0) as f64, note.y.max(0) as f64);
     }
 
     let window = builder.build().map_err(|e| e.to_string())?;
 
-    // Apply Linux UTILITY + SKIP_TASKBAR + SKIP_PAGER hints BEFORE mapping so ALT+TAB ignores it
+    // Configure native Wayland org_kde_plasma_shell hooks (or X11 UTILITY/EWMH hints before map)
     configure_sticky_note_window(&window);
 
     let _ = window.show();
-    reinforce_skip_switcher_post_show(&window);
+    reinforce_skip_switcher_post_show(&window, PlasmaWindowRole::StickyNote);
     let _ = window.set_focus();
 
     // Wire native OS window lifecycle events directly back into SQLite
@@ -374,6 +383,7 @@ pub fn hide_note_window(
 
 pub fn close_note_window_permanently(app: &AppHandle, note_id: &str) {
     let label = note_window_label(note_id);
+    cleanup_window_surface(&label);
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.destroy();
     }
