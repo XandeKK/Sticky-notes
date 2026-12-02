@@ -1,0 +1,20 @@
+[package]
+name = "smart-sticky-notes"
+version = "0.1.0"
+description = "Smart Sticky Notes - Lightweight Linux desktop sticky notes and recurring checklists"
+authors = ["Smart Sticky Notes"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "linux-libxdo"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"

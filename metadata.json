@@ -1,0 +1,6 @@
+{
+  "name": "Smart Sticky Notes",
+  "description": "A lightweight, minimalist Linux desktop sticky notes and recurring checklist application for tracking daily, weekly, and monthly tasks with full local history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
