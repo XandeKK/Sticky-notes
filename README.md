@@ -2,25 +2,54 @@
 
 A lightweight, offline-first **Linux desktop Sticky Notes & Recurring Checklist application** built with **Tauri 2.x, Rust, SQLite, HTML5, CSS3, and Vanilla JavaScript**.
 
-Each sticky note runs as its own independent, frameless floating Linux desktop window directly on your desktop (GNOME, KDE Plasma, X11, and Wayland) — never confined to a browser tab.
+Each sticky note runs as an independent, frameless floating desktop widget, paired with a discreet **Desktop Edge Sidebar** quick-access launcher and a compact **Notes Manager** window — designed to integrate cleanly with Linux desktops (GNOME, KDE Plasma, X11, and Wayland).
 
 ---
 
 ## Project Architecture
 
 - **`src-tauri/`** — Native Rust + Tauri 2.x backend
-  - `src/main.rs` — Tauri 2 entry point, IPC command handlers, global shortcut (`Ctrl+Alt+N`), autostart, notifications, and multi-window startup restoration
-  - `src/windows.rs` — Independent floating sticky note window spawning (`WebviewWindowBuilder`), native position/size persistence on move/resize, hide-on-close, always-on-top, shade/minimize, and X11/Wayland session awareness
+  - `src/main.rs` — Tauri 2 entry point, IPC command handlers, global shortcut (`Ctrl+Alt+N`), XDG autostart, native notifications, and independent startup restoration for the sidebar and floating notes
+  - `src/linux_wm.rs` — Native Linux GTK3 / GDK / X11 EWMH window-type and switcher-exclusion hints (`UTILITY`, `DOCK`, `SKIP_TASKBAR`, `SKIP_PAGER`, `STICKY`) applied prior to window mapping
+  - `src/windows.rs` — Independent window lifecycles for the **Desktop Sidebar** (`sidebar`), **Floating Sticky Notes** (`sticky-*`), and **Manager Window** (`main`), with native monitor-edge positioning, smooth hover resize, position/dimension persistence, and single-instance note focus
   - `src/db.rs` & `migrations/001_init.sql` — Local SQLite database (`~/.local/share/smart-sticky-notes/notes.db`) storing notes, window geometry, tasks, period-keyed completion history, and preferences
   - `src/recurrence.rs` — Timezone-safe local-date period key engine (`daily:YYYY-MM-DD`, `weekly:YYYY-MM-DD`, `monthly:YYYY-MM`)
-  - `src/tray.rs` — Native Linux system tray menu (`New Sticky Note`, `New Daily Checklist`, `Show All Notes`, `Hide All Notes`, `Open Notes Manager`, `Quit`)
-  - `capabilities/default.json` — Tauri 2 ACL permissions for `main` and `sticky-*` windows
-- **Frontend (rendered inside Tauri's native WebView — pure HTML5, CSS3, Vanilla JS)**
-  - `index.html` + `src/js/manager.js` — Compact native Notes Manager window (overview, progress rings, search, history, archive, settings)
+  - `src/tray.rs` — Native Linux system tray menu (`New Sticky Note`, `New Daily Checklist`, `Show / Hide Desktop Sidebar`, `Show All Notes`, `Hide All Notes`, `Open Notes Manager`, `Quit`)
+  - `capabilities/default.json` — Tauri 2 ACL permissions for `main`, `sidebar`, and `sticky-*` windows
+- **Frontend (pure HTML5, CSS3, Vanilla JS inside Tauri's native WebView)**
+  - `sidebar.html` + `src/js/sidebar.js` — Discreet edge-docked quick-access launcher (collapsed rail + hover/click expanded panel with Daily/Weekly/Monthly indicators, note launcher, pin toggle, and settings button)
   - `note.html` + `src/js/note-window.js` — Independent floating desktop Sticky Note window (plain text or interactive Daily/Weekly/Monthly checklist with drag-and-drop tasks)
+  - `index.html` + `src/js/manager.js` — Compact native Notes Manager window (overview, progress rings, search, history, archive, sidebar & system settings)
   - `src/js/api.js` — Tauri 2 IPC & cross-window event bridge
-  - `src/js/recurrence.js` — Local-date recurrence helpers
-  - `src/styles/` — Pure CSS3 stylesheets (`base.css`, `manager.css`, `note.css`) with Light & Dark themes and 6 paper palettes
+  - `src/styles/` — Pure CSS3 stylesheets (`base.css`, `manager.css`, `note.css`, `sidebar.css`) with Light & Dark themes and 6 paper palettes
+
+---
+
+## Desktop Edge Sidebar
+
+- Attaches to the **right edge** of your Linux desktop by default (configurable to **left** or **right** in **Settings**), vertically centered with a configurable **vertical offset**.
+- Collapses to a discreet `44px` translucent edge rail displaying minimal **D / W / M** progress bars so it stays unobtrusive while you work in other apps.
+- Uses native DOM `mouseenter` / `mouseleave` and click events (zero mouse-polling background loops) to smoothly expand to your configured width (`220px`–`380px`) and auto-collapse after a short delay unless **Pinned**.
+- Clicking any note opens it or focuses its existing window (never creates duplicates).
+- Has a completely independent lifecycle: closing the Notes Manager window hides it to the system tray without closing the sidebar or open sticky notes.
+
+---
+
+## Linux ALT+TAB Exclusion (X11 vs. Wayland)
+
+Sticky notes and the Desktop Edge Sidebar are configured in `src-tauri/src/linux_wm.rs` **before window mapping** so they behave like desktop widgets rather than regular application windows, while keeping the Main Manager window accessible in normal application switching:
+
+- **X11 (GNOME X11, KDE Plasma X11, XFCE, Cinnamon, MATE)**:
+  - **Sticky Notes (`sticky-*`)**: `_NET_WM_WINDOW_TYPE_UTILITY` + `_NET_WM_STATE_SKIP_TASKBAR` + `_NET_WM_STATE_SKIP_PAGER` (excluded from ALT+TAB and taskbar while remaining draggable, resizable, keyboard-focusable for typing, and independently supporting Always-on-Top).
+  - **Desktop Sidebar (`sidebar`)**: `_NET_WM_WINDOW_TYPE_DOCK` + `_NET_WM_STATE_SKIP_TASKBAR` + `_NET_WM_STATE_SKIP_PAGER` + `_NET_WM_STATE_STICKY` (excluded from ALT+TAB/taskbar/overview and present across all workspaces).
+- **Wayland (GNOME Wayland & KDE Plasma Wayland)**:
+  - GTK skip-taskbar, skip-pager, utility/dock hints, and window roles (`smart-sticky-note`, `smart-sticky-sidebar`) are applied.
+  - Because Wayland's `xdg-shell` protocol intentionally restricts client applications from controlling global edge coordinates or overriding compositor ALT+TAB switchers (especially on GNOME Mutter, which does not implement `wlr-layer-shell`), you have two practical options if your Wayland compositor still shows sticky notes in ALT+TAB:
+    1. **Launch via XWayland** for full EWMH ALT+TAB exclusion and exact screen-edge anchoring:
+       ```bash
+       GDK_BACKEND=x11 smart-sticky-notes
+       ```
+    2. **KDE Plasma Wayland Window Rule**: In *System Settings → Window Management → Window Rules*, add a rule matching window class `smart-sticky-notes` and window title/role (`smart-sticky-note` / `smart-sticky-sidebar`), then set **Skip switcher = Force Yes** and **Skip taskbar = Force Yes**.
 
 ---
 
@@ -49,36 +78,15 @@ Each sticky note runs as its own independent, frameless floating Linux desktop w
 
 ## Running & Building on Linux
 
-### 1. Install Dependencies
-
 ```bash
+# 1. Install Node dependencies
 npm install
-```
 
-### 2. Launch in Development Mode (Native Desktop Windows)
-
-```bash
+# 2. Launch native desktop application in development mode
 npm run tauri dev
-```
 
-This launches the native **Smart Sticky Notes** manager window, places an icon in your Linux system tray, registers `Ctrl+Alt+N` globally, and spawns your saved sticky notes directly on your Linux desktop.
-
-### 3. Build Distributable Linux Packages (`.deb` and `.AppImage`)
-
-```bash
+# 3. Build distributable Linux packages (.deb and .AppImage)
 npm run tauri build
 ```
 
-Generated Linux installers will be located in:
-- `src-tauri/target/release/bundle/deb/` (`.deb` package for Debian/Ubuntu)
-- `src-tauri/target/release/bundle/appimage/` (`.AppImage` universal Linux binary)
-
----
-
-## Using the Desktop Application
-
-- **Floating Sticky Notes**: Drag any note by its top title bar to move it anywhere on your Linux desktop, drag edges/corners to resize, click the **Pin** button for Always-on-Top, click **Palette** to change color/opacity, click **Chevron** to shade/collapse the native window, or click **×** to hide it without deleting content.
-- **Interactive Recurring Checklists**: Directly inside any floating checklist window, check off tasks for the current local Day, Week, or Month, add tasks with optional details, edit inline, filter **All / Pending / Done**, and drag-and-drop to reorder.
-- **Automatic Resets & History**: Completion records are saved per local period key in SQLite. When a new day, week (configured reset day), or month starts, tasks automatically reset while all past periods stay browsable under **History** in the Manager window.
-- **System Tray & Global Shortcut**: Press `Ctrl+Alt+N` anywhere on your desktop to spawn a new floating sticky note, or use the system tray icon to show/hide all notes, create a note/checklist, open the Manager window, or quit cleanly.
-- **Offline SQLite Database**: Stored at `~/.local/share/smart-sticky-notes/notes.db`. Full JSON backup export and import are available in **Settings**.
+Generated installers will be located in `src-tauri/target/release/bundle/deb/` and `src-tauri/target/release/bundle/appimage/`.

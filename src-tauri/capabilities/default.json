@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default native capabilities for the Smart Sticky Notes manager and all floating sticky note windows",
-  "windows": ["main", "sticky-*"],
+  "description": "Default native capabilities for the Smart Sticky Notes manager, desktop sidebar, and all floating sticky note windows",
+  "windows": ["main", "sidebar", "sticky-*"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

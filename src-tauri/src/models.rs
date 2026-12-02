@@ -1,5 +1,33 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+fn default_false() -> bool {
+    false
+}
+fn default_theme() -> String {
+    "light".to_string()
+}
+fn default_weekly_reset_day() -> u32 {
+    1
+}
+fn default_global_shortcut() -> String {
+    "Ctrl+Alt+N".to_string()
+}
+fn default_sidebar_position() -> String {
+    "right".to_string()
+}
+fn default_sidebar_width() -> i32 {
+    280
+}
+fn default_sidebar_vertical_offset() -> i32 {
+    0
+}
+fn default_sidebar_opacity() -> f64 {
+    0.94
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StickyNote {
@@ -49,27 +77,61 @@ pub struct CompletionRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
+    #[serde(default = "default_theme")]
     pub theme: String, // "light" | "dark"
+    #[serde(default = "default_weekly_reset_day")]
     pub weekly_reset_day: u32,
+    #[serde(default = "default_false")]
     pub start_minimized: bool,
+    #[serde(default = "default_false")]
     pub launch_at_login: bool,
+    #[serde(default = "default_false")]
     pub enable_notifications: bool,
+    #[serde(default = "default_false")]
     pub default_always_on_top: bool,
+    #[serde(default = "default_true")]
     pub window_transparency: bool,
+    #[serde(default = "default_global_shortcut")]
     pub global_shortcut: String,
+
+    // Desktop Edge Sidebar preferences
+    #[serde(default = "default_true")]
+    pub sidebar_enabled: bool,
+    #[serde(default = "default_sidebar_position")]
+    pub sidebar_position: String, // "right" | "left"
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: i32, // 220..380 px when expanded
+    #[serde(default = "default_sidebar_vertical_offset")]
+    pub sidebar_vertical_offset: i32, // px offset from vertical center (-300..300)
+    #[serde(default = "default_true")]
+    pub sidebar_auto_hide: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_expand_on_hover: bool,
+    #[serde(default = "default_false")]
+    pub sidebar_pinned: bool,
+    #[serde(default = "default_sidebar_opacity")]
+    pub sidebar_opacity: f64, // 0.65..1.0
 }
 
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
-            theme: "light".to_string(),
-            weekly_reset_day: 1, // Monday
+            theme: default_theme(),
+            weekly_reset_day: default_weekly_reset_day(),
             start_minimized: false,
             launch_at_login: false,
             enable_notifications: false,
             default_always_on_top: false,
             window_transparency: true,
-            global_shortcut: "Ctrl+Alt+N".to_string(),
+            global_shortcut: default_global_shortcut(),
+            sidebar_enabled: true,
+            sidebar_position: default_sidebar_position(),
+            sidebar_width: default_sidebar_width(),
+            sidebar_vertical_offset: default_sidebar_vertical_offset(),
+            sidebar_auto_hide: true,
+            sidebar_expand_on_hover: true,
+            sidebar_pinned: false,
+            sidebar_opacity: default_sidebar_opacity(),
         }
     }
 }
@@ -142,4 +204,5 @@ pub struct SystemInfo {
     pub display_server: String,
     pub desktop_env: String,
     pub db_path: String,
+    pub alt_tab_behavior: String,
 }

@@ -1,6 +1,8 @@
 use crate::db::Database;
 use crate::models::CreateNoteInput;
-use crate::windows::{hide_all_note_windows, open_note_window, show_all_note_windows};
+use crate::windows::{
+    hide_all_note_windows, open_note_window, show_all_note_windows, toggle_sidebar_window,
+};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -16,6 +18,13 @@ pub fn setup_system_tray(app: &AppHandle, db: Arc<Mutex<Database>>) -> tauri::Re
         None::<&str>,
     )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
+    let toggle_sidebar = MenuItem::with_id(
+        app,
+        "tray_toggle_sidebar",
+        "Show / Hide Desktop Sidebar",
+        true,
+        None::<&str>,
+    )?;
     let show_all = MenuItem::with_id(
         app,
         "tray_show_all",
@@ -43,7 +52,15 @@ pub fn setup_system_tray(app: &AppHandle, db: Arc<Mutex<Database>>) -> tauri::Re
     let menu = Menu::with_items(
         app,
         &[
-            &new_note, &new_daily, &sep1, &show_all, &hide_all, &open_mgr, &sep2, &quit,
+            &new_note,
+            &new_daily,
+            &sep1,
+            &toggle_sidebar,
+            &show_all,
+            &hide_all,
+            &open_mgr,
+            &sep2,
+            &quit,
         ],
     )?;
 
@@ -87,6 +104,9 @@ pub fn setup_system_tray(app: &AppHandle, db: Arc<Mutex<Database>>) -> tauri::Re
                         let _ = app.emit("notes-changed", ());
                     }
                 }
+            }
+            "tray_toggle_sidebar" => {
+                let _ = toggle_sidebar_window(app, &db_menu);
             }
             "tray_show_all" => {
                 let _ = show_all_note_windows(app, &db_menu);

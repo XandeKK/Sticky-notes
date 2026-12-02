@@ -9,6 +9,7 @@ export default defineConfig({
       input: {
         main: path.resolve(__dirname, 'index.html'),
         note: path.resolve(__dirname, 'note.html'),
+        sidebar: path.resolve(__dirname, 'sidebar.html'),
       },
     },
   },

@@ -1,4 +1,4 @@
-import { api, onAppEvent } from './api.js';
+import { api, DEFAULT_PREFERENCES, onAppEvent } from './api.js';
 import {
   getPeriodKey,
   getRecentPeriods,
@@ -6,22 +6,17 @@ import {
   WEEKDAY_NAMES,
 } from './recurrence.js';
 
+const initialTabParam = new URLSearchParams(window.location.search).get('tab');
+
 const state = {
   notes: [],
   tasks: [],
   completions: [],
-  preferences: {
-    theme: 'light',
-    weeklyResetDay: 1,
-    startMinimized: false,
-    launchAtLogin: false,
-    enableNotifications: false,
-    defaultAlwaysOnTop: false,
-    windowTransparency: true,
-    globalShortcut: 'Ctrl+Alt+N',
-  },
+  preferences: { ...DEFAULT_PREFERENCES },
   systemInfo: null,
-  activeTab: 'notes',
+  activeTab: ['notes', 'history', 'archive', 'settings'].includes(initialTabParam)
+    ? initialTabParam
+    : 'notes',
   searchQuery: '',
   categoryFilter: 'all', // all | daily | weekly | monthly | text
   historyRecurrence: 'daily',
@@ -498,6 +493,84 @@ function renderSettingsTab() {
     <section class="settings-group">
       <div class="settings-row">
         <div>
+          <div class="settings-label">Desktop Edge Sidebar</div>
+          <div class="settings-hint">Discreet quick-access launcher attached to the screen edge</div>
+        </div>
+        <input id="pref-sidebar-enabled" type="checkbox" ${p.sidebarEnabled ? 'checked' : ''} />
+      </div>
+
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Sidebar Screen Edge</div>
+          <div class="settings-hint">Attach to the right or left border of your Linux desktop</div>
+        </div>
+        <select id="pref-sidebar-pos" class="filter-select">
+          <option value="right" ${p.sidebarPosition !== 'left' ? 'selected' : ''}>Right edge</option>
+          <option value="left" ${p.sidebarPosition === 'left' ? 'selected' : ''}>Left edge</option>
+        </select>
+      </div>
+
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Expanded Sidebar Width</div>
+          <div class="settings-hint">Width of the quick-access panel when expanded</div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <input id="pref-sidebar-width" type="range" min="220" max="380" step="10" value="${Number(p.sidebarWidth || 280)}" style="width: 96px;" />
+          <span id="pref-sidebar-width-val" class="tabular" style="font-size: 11.5px; min-width: 38px; text-align: right;">${Number(p.sidebarWidth || 280)}px</span>
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Vertical Offset</div>
+          <div class="settings-hint">0px centers vertically; negative moves up, positive moves down</div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <input id="pref-sidebar-offset" type="range" min="-280" max="280" step="20" value="${Number(p.sidebarVerticalOffset || 0)}" style="width: 96px;" />
+          <span id="pref-sidebar-offset-val" class="tabular" style="font-size: 11.5px; min-width: 44px; text-align: right;">${Number(p.sidebarVerticalOffset || 0)}px</span>
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Expand on Hover</div>
+          <div class="settings-hint">Smoothly open the launcher when moving the cursor over the edge rail</div>
+        </div>
+        <input id="pref-sidebar-hover" type="checkbox" ${p.sidebarExpandOnHover ? 'checked' : ''} />
+      </div>
+
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Auto-Hide After Mouse Leaves</div>
+          <div class="settings-hint">Collapse back to the narrow edge rail after a short delay</div>
+        </div>
+        <input id="pref-sidebar-autohide" type="checkbox" ${p.sidebarAutoHide ? 'checked' : ''} />
+      </div>
+
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Pin Sidebar Expanded</div>
+          <div class="settings-hint">Keep the launcher panel open without auto-collapsing</div>
+        </div>
+        <input id="pref-sidebar-pinned" type="checkbox" ${p.sidebarPinned ? 'checked' : ''} />
+      </div>
+
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Sidebar Opacity</div>
+          <div class="settings-hint">Adjust translucency of the desktop edge launcher</div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <input id="pref-sidebar-opacity" type="range" min="0.65" max="1" step="0.03" value="${Number(p.sidebarOpacity ?? 0.94)}" style="width: 96px;" />
+          <span id="pref-sidebar-opacity-val" class="tabular" style="font-size: 11.5px; min-width: 36px; text-align: right;">${Math.round(Number(p.sidebarOpacity ?? 0.94) * 100)}%</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-group">
+      <div class="settings-row">
+        <div>
           <div class="settings-label">Global New Note Shortcut</div>
           <div class="settings-hint">Spawns a floating note anywhere on your Linux desktop</div>
         </div>
@@ -517,6 +590,7 @@ function renderSettingsTab() {
 
     <div class="system-meta">
       <div><strong>Display Server:</strong> ${escapeHtml(info.displayServer)} · <strong>Desktop:</strong> ${escapeHtml(info.desktopEnv)}</div>
+      <div><strong>ALT+TAB Exclusion:</strong> ${escapeHtml(info.altTabBehavior || 'X11 EWMH UTILITY/DOCK + SKIP_TASKBAR + SKIP_PAGER')}</div>
       <div class="tabular" style="word-break: break-all;"><strong>SQLite DB:</strong> ${escapeHtml(info.dbPath)}</div>
     </div>
   `;
@@ -536,6 +610,33 @@ function renderSettingsTab() {
   mainEl.querySelector('#pref-ontop')?.addEventListener('change', (e) => savePrefPatch({ defaultAlwaysOnTop: e.target.checked }));
   mainEl.querySelector('#pref-transparency')?.addEventListener('change', (e) => savePrefPatch({ windowTransparency: e.target.checked }));
   mainEl.querySelector('#pref-notif')?.addEventListener('change', (e) => savePrefPatch({ enableNotifications: e.target.checked }));
+
+  mainEl.querySelector('#pref-sidebar-enabled')?.addEventListener('change', (e) => savePrefPatch({ sidebarEnabled: e.target.checked }));
+  mainEl.querySelector('#pref-sidebar-pos')?.addEventListener('change', (e) => savePrefPatch({ sidebarPosition: e.target.value }));
+  mainEl.querySelector('#pref-sidebar-hover')?.addEventListener('change', (e) => savePrefPatch({ sidebarExpandOnHover: e.target.checked }));
+  mainEl.querySelector('#pref-sidebar-autohide')?.addEventListener('change', (e) => savePrefPatch({ sidebarAutoHide: e.target.checked }));
+  mainEl.querySelector('#pref-sidebar-pinned')?.addEventListener('change', (e) => savePrefPatch({ sidebarPinned: e.target.checked }));
+
+  const widthSlider = mainEl.querySelector('#pref-sidebar-width');
+  widthSlider?.addEventListener('input', (e) => {
+    const label = mainEl.querySelector('#pref-sidebar-width-val');
+    if (label) label.textContent = `${e.target.value}px`;
+  });
+  widthSlider?.addEventListener('change', (e) => savePrefPatch({ sidebarWidth: Number(e.target.value) }));
+
+  const offsetSlider = mainEl.querySelector('#pref-sidebar-offset');
+  offsetSlider?.addEventListener('input', (e) => {
+    const label = mainEl.querySelector('#pref-sidebar-offset-val');
+    if (label) label.textContent = `${e.target.value}px`;
+  });
+  offsetSlider?.addEventListener('change', (e) => savePrefPatch({ sidebarVerticalOffset: Number(e.target.value) }));
+
+  const opSlider = mainEl.querySelector('#pref-sidebar-opacity');
+  opSlider?.addEventListener('input', (e) => {
+    const label = mainEl.querySelector('#pref-sidebar-opacity-val');
+    if (label) label.textContent = `${Math.round(Number(e.target.value) * 100)}%`;
+  });
+  opSlider?.addEventListener('change', (e) => savePrefPatch({ sidebarOpacity: Number(e.target.value) }));
 
   mainEl.querySelector('#btn-test-notif')?.addEventListener('click', async () => {
     const pending = await api.sendDailyReminder();
@@ -685,6 +786,10 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
   });
 });
 
+document.getElementById('btn-toggle-sidebar')?.addEventListener('click', async () => {
+  await api.toggleSidebarWindow();
+});
+
 document.getElementById('btn-show-all').addEventListener('click', async () => {
   await api.showAllNoteWindows();
   await refreshData();
@@ -721,6 +826,12 @@ importInput.addEventListener('change', async (e) => {
   await refreshData();
   await onAppEvent('notes-changed', refreshData);
   await onAppEvent('preferences-changed', refreshData);
+  await onAppEvent('navigate-manager-tab', (tab) => {
+    if (['notes', 'history', 'archive', 'settings'].includes(tab)) {
+      state.activeTab = tab;
+      render();
+    }
+  });
 
   // Re-evaluate local recurrence period keys automatically across midnight
   let lastLocalDay = new Date().toDateString();

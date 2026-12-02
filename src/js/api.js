@@ -23,7 +23,7 @@ export async function onAppEvent(eventName, handler) {
   if (!isNativeTauri()) {
     const channel = new BroadcastChannel('smart_sticky_notes_sync');
     const listener = (ev) => {
-      if (ev.data === eventName) handler();
+      if (ev.data && ev.data.name === eventName) handler(ev.data.payload);
     };
     channel.addEventListener('message', listener);
     return () => {
@@ -31,16 +31,35 @@ export async function onAppEvent(eventName, handler) {
       channel.close();
     };
   }
-  return listen(eventName, () => handler());
+  return listen(eventName, (event) => handler(event.payload));
 }
 
 // Lightweight local fallback strictly when Vite dev HTML is inspected outside Tauri.
-const FALLBACK_KEY = 'smart_sticky_notes_tauri_dev_cache_v2';
+const FALLBACK_KEY = 'smart_sticky_notes_tauri_dev_cache_v3';
 
-function notifyFallback() {
+export const DEFAULT_PREFERENCES = {
+  theme: 'light',
+  weeklyResetDay: 1,
+  startMinimized: false,
+  launchAtLogin: false,
+  enableNotifications: false,
+  defaultAlwaysOnTop: false,
+  windowTransparency: true,
+  globalShortcut: 'Ctrl+Alt+N',
+  sidebarEnabled: true,
+  sidebarPosition: 'right',
+  sidebarWidth: 280,
+  sidebarVerticalOffset: 0,
+  sidebarAutoHide: true,
+  sidebarExpandOnHover: true,
+  sidebarPinned: false,
+  sidebarOpacity: 0.94,
+};
+
+function notifyFallback(name = 'notes-changed', payload = null) {
   try {
     const ch = new BroadcastChannel('smart_sticky_notes_sync');
-    ch.postMessage('notes-changed');
+    ch.postMessage({ name, payload });
     ch.close();
   } catch {
     // Ignore if unsupported
@@ -92,10 +111,30 @@ function defaultFallbackState() {
         updatedAt: now,
       },
       {
+        id: 'note-monthly-1',
+        title: 'Monthly Reset',
+        kind: 'checklist',
+        content: '',
+        recurrence: 'monthly',
+        color: 'sky',
+        pinned: false,
+        archived: false,
+        x: 770,
+        y: 90,
+        width: 320,
+        height: 350,
+        isShaded: false,
+        isHidden: true,
+        alwaysOnTop: false,
+        opacity: 0.97,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
         id: 'note-text-1',
         title: 'Scratchpad',
         kind: 'text',
-        content: 'Run `npm run tauri dev` on Linux to launch independent floating native windows.',
+        content: 'Run `npm run tauri dev` on Linux to launch native floating notes and the edge sidebar.',
         recurrence: null,
         color: 'paper',
         pinned: false,
@@ -118,25 +157,23 @@ function defaultFallbackState() {
       { id: 'task-d3', noteId: 'note-daily-1', title: 'Clear inbox & code reviews', details: '', position: 2, createdAt: now },
       { id: 'task-w1', noteId: 'note-weekly-1', title: 'Run Linux system updates', details: '', position: 0, createdAt: now },
       { id: 'task-w2', noteId: 'note-weekly-1', title: 'Verify dotfiles & notes backup', details: '', position: 1, createdAt: now },
+      { id: 'task-m1', noteId: 'note-monthly-1', title: 'Review monthly budget & subscriptions', details: '', position: 0, createdAt: now },
     ],
     completions: [],
-    preferences: {
-      theme: 'light',
-      weeklyResetDay: 1,
-      startMinimized: false,
-      launchAtLogin: false,
-      enableNotifications: false,
-      defaultAlwaysOnTop: false,
-      windowTransparency: true,
-      globalShortcut: 'Ctrl+Alt+N',
-    },
+    preferences: { ...DEFAULT_PREFERENCES },
   };
 }
 
 function readFallback() {
   try {
     const raw = window.localStorage.getItem(FALLBACK_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        ...parsed,
+        preferences: { ...DEFAULT_PREFERENCES, ...(parsed.preferences || {}) },
+      };
+    }
   } catch {
     // Ignore storage read issues
   }
@@ -151,7 +188,7 @@ function writeFallback(data) {
   } catch {
     // Ignore storage write issues
   }
-  notifyFallback();
+  notifyFallback('notes-changed');
 }
 
 export const api = {
@@ -347,11 +384,36 @@ export const api = {
     }
   },
 
+  async openSidebarWindow() {
+    if (isNativeTauri()) return invoke('open_sidebar_window');
+    window.location.href = 'sidebar.html';
+  },
+
+  async hideSidebarWindow() {
+    if (isNativeTauri()) return invoke('hide_sidebar_window');
+    window.location.href = 'index.html';
+  },
+
+  async toggleSidebarWindow() {
+    if (isNativeTauri()) return invoke('toggle_sidebar_window');
+    window.location.href = 'sidebar.html';
+  },
+
+  async setSidebarExpanded(expanded) {
+    if (isNativeTauri()) return invoke('set_sidebar_expanded', { expanded });
+  },
+
+  async openManagerWindow(tab = null) {
+    if (isNativeTauri()) return invoke('open_manager_window', { tab });
+    window.location.href = tab ? `index.html?tab=${encodeURIComponent(tab)}` : 'index.html';
+  },
+
   async updatePreferences(preferences) {
     if (isNativeTauri()) return invoke('update_preferences', { preferences });
     const state = readFallback();
-    state.preferences = preferences;
+    state.preferences = { ...DEFAULT_PREFERENCES, ...preferences };
     writeFallback(state);
+    notifyFallback('preferences-changed', state.preferences);
   },
 
   async exportBackup() {
@@ -366,7 +428,7 @@ export const api = {
       notes: backup.notes || [],
       tasks: backup.tasks || [],
       completions: backup.completions || [],
-      preferences: backup.preferences || defaultFallbackState().preferences,
+      preferences: { ...DEFAULT_PREFERENCES, ...(backup.preferences || {}) },
     });
   },
 
@@ -376,6 +438,7 @@ export const api = {
       displayServer: 'Tauri WebView required (run `npm run tauri dev` on Linux)',
       desktopEnv: 'Linux Desktop (GNOME / KDE Plasma)',
       dbPath: '~/.local/share/smart-sticky-notes/notes.db',
+      altTabBehavior: 'Applies X11 EWMH UTILITY/DOCK + SKIP_TASKBAR + SKIP_PAGER hints on Linux',
     };
   },
 

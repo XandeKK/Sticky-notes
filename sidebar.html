@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Smart Sticky Notes Sidebar</title>
+    <link rel="stylesheet" href="/src/styles/base.css" />
+    <link rel="stylesheet" href="/src/styles/sidebar.css" />
+  </head>
+  <body class="sidebar-body">
+    <aside id="sidebar-shell" class="sidebar-shell collapsed" data-side="right" aria-label="Sticky Notes Quick Launcher">
+      <!-- Collapsed Slim Edge Rail -->
+      <div id="rail-view" class="rail-view">
+        <button id="rail-expand-btn" type="button" class="rail-btn" title="Expand Sticky Notes sidebar" aria-label="Expand sidebar">
+          <svg id="rail-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m15 18-6-6 6-6" />
+          </svg>
+        </button>
+
+        <button id="rail-new-note" type="button" class="rail-btn rail-accent" title="New Sticky Note" aria-label="Create new sticky note">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </button>
+
+        <div class="rail-divider" aria-hidden="true"></div>
+
+        <!-- Daily / Weekly / Monthly minimalist progress indicators -->
+        <button type="button" class="rail-cadence" data-rail-filter="daily" title="Daily checklists">
+          <span class="rail-cadence-label">D</span>
+          <span class="rail-mini-track"><span id="rail-bar-daily" class="rail-mini-fill daily" style="width: 0%;"></span></span>
+        </button>
+
+        <button type="button" class="rail-cadence" data-rail-filter="weekly" title="Weekly checklists">
+          <span class="rail-cadence-label">W</span>
+          <span class="rail-mini-track"><span id="rail-bar-weekly" class="rail-mini-fill weekly" style="width: 0%;"></span></span>
+        </button>
+
+        <button type="button" class="rail-cadence" data-rail-filter="monthly" title="Monthly checklists">
+          <span class="rail-cadence-label">M</span>
+          <span class="rail-mini-track"><span id="rail-bar-monthly" class="rail-mini-fill monthly" style="width: 0%;"></span></span>
+        </button>
+
+        <div class="rail-spacer"></div>
+
+        <button id="rail-settings" type="button" class="rail-btn" title="Open Settings" aria-label="Open Settings">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Expanded Quick-Access Launcher Panel -->
+      <div id="panel-view" class="panel-view">
+        <header class="panel-header">
+          <div class="panel-brand">
+            <span class="panel-title">Sticky Notes</span>
+          </div>
+          <div class="panel-header-actions">
+            <button id="btn-sidebar-new" type="button" class="icon-btn" title="New Sticky Note" aria-label="New Sticky Note">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
+            <button id="btn-sidebar-pin" type="button" class="icon-btn" title="Pin sidebar open" aria-label="Pin sidebar open">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 17v5" />
+                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+              </svg>
+            </button>
+            <button id="btn-sidebar-settings" type="button" class="icon-btn" title="Open Settings" aria-label="Open Settings">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Quick Access Daily / Weekly / Monthly Checklist Indicators -->
+        <section class="cadence-strip" aria-label="Recurring checklist filters">
+          <button type="button" class="cadence-btn" data-filter="daily">
+            <span class="cadence-top">
+              <span class="cadence-name">Daily</span>
+              <span id="count-daily" class="cadence-count tabular">0/0</span>
+            </span>
+            <span class="cadence-track"><span id="bar-daily" class="cadence-fill daily" style="width: 0%;"></span></span>
+          </button>
+
+          <button type="button" class="cadence-btn" data-filter="weekly">
+            <span class="cadence-top">
+              <span class="cadence-name">Weekly</span>
+              <span id="count-weekly" class="cadence-count tabular">0/0</span>
+            </span>
+            <span class="cadence-track"><span id="bar-weekly" class="cadence-fill weekly" style="width: 0%;"></span></span>
+          </button>
+
+          <button type="button" class="cadence-btn" data-filter="monthly">
+            <span class="cadence-top">
+              <span class="cadence-name">Monthly</span>
+              <span id="count-monthly" class="cadence-count tabular">0/0</span>
+            </span>
+            <span class="cadence-track"><span id="bar-monthly" class="cadence-fill monthly" style="width: 0%;"></span></span>
+          </button>
+        </section>
+
+        <!-- Notes List -->
+        <div id="sidebar-notes" class="sidebar-notes"></div>
+
+        <!-- Quick Footer Actions -->
+        <footer class="panel-footer">
+          <button id="btn-quick-checklist" type="button" class="footer-link">+ Checklist</button>
+          <button id="btn-open-manager" type="button" class="footer-link">Manager</button>
+        </footer>
+      </div>
+    </aside>
+
+    <script type="module" src="/src/js/sidebar.js"></script>
+  </body>
+</html>

@@ -1,20 +1,23 @@
 use crate::db::Database;
-use crate::models::{StickyNote, SystemInfo};
+use crate::linux_wm::{
+    configure_sidebar_window, configure_sticky_note_window, describe_alt_tab_behavior,
+    is_wayland_session, reinforce_skip_switcher_post_show,
+};
+use crate::models::{AppPreferences, StickyNote, SystemInfo};
 use std::env;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
 pub const SHADED_HEIGHT: f64 = 42.0;
+pub const SIDEBAR_LABEL: &str = "sidebar";
+pub const SIDEBAR_COLLAPSED_WIDTH: f64 = 44.0;
+pub const SIDEBAR_DEFAULT_HEIGHT: f64 = 480.0;
 
 pub fn note_window_label(note_id: &str) -> String {
     format!("sticky-{}", note_id)
-}
-
-pub fn is_wayland_session() -> bool {
-    env::var("XDG_SESSION_TYPE")
-        .map(|v| v.eq_ignore_ascii_case("wayland"))
-        .unwrap_or(false)
-        || env::var("WAYLAND_DISPLAY").is_ok()
 }
 
 pub fn collect_system_info(db_path: String) -> SystemInfo {
@@ -32,10 +35,221 @@ pub fn collect_system_info(db_path: String) -> SystemInfo {
         display_server,
         desktop_env,
         db_path,
+        alt_tab_behavior: describe_alt_tab_behavior(),
     }
 }
 
+/// Computes logical (x, y, height) for anchoring the Desktop Edge Sidebar to the left or right
+/// edge of the primary monitor, vertically centered plus the user's configured vertical offset.
+fn compute_sidebar_bounds(
+    window: &WebviewWindow,
+    prefs: &AppPreferences,
+    target_width: f64,
+) -> Option<(f64, f64, f64)> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())?;
+
+    let scale = monitor.scale_factor();
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+
+    let mon_x = mon_pos.x as f64 / scale;
+    let mon_y = mon_pos.y as f64 / scale;
+    let mon_w = mon_size.width as f64 / scale;
+    let mon_h = mon_size.height as f64 / scale;
+
+    let height = SIDEBAR_DEFAULT_HEIGHT.min((mon_h - 64.0).max(280.0));
+    let x = if prefs.sidebar_position == "left" {
+        mon_x
+    } else {
+        (mon_x + mon_w - target_width).max(mon_x)
+    };
+
+    let centered_y = mon_y + (mon_h - height) / 2.0 + (prefs.sidebar_vertical_offset as f64);
+    let min_y = mon_y + 16.0;
+    let max_y = (mon_y + mon_h - height - 16.0).max(min_y);
+    let y = centered_y.clamp(min_y, max_y);
+
+    Some((x, y, height))
+}
+
+/// Opens or focuses the Main Notes Manager window and optionally navigates to a specific tab.
+pub fn open_manager_window(app: &AppHandle, tab: Option<String>) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        if let Some(target_tab) = tab {
+            let _ = app.emit("navigate-manager-tab", target_tab);
+        }
+    }
+    Ok(())
+}
+
+/// Spawns or updates the discreet Desktop Edge Sidebar window.
+/// Independent of the Main Manager window and individual sticky notes.
+pub fn open_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<(), String> {
+    let prefs = db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_preferences()
+        .map_err(|e| e.to_string())?;
+
+    if !prefs.sidebar_enabled {
+        hide_sidebar_window(app);
+        return Ok(());
+    }
+
+    let expanded = prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
+    let target_width = if expanded {
+        prefs.sidebar_width.clamp(220, 380) as f64
+    } else {
+        SIDEBAR_COLLAPSED_WIDTH
+    };
+
+    if let Some(existing) = app.get_webview_window(SIDEBAR_LABEL) {
+        let _ = existing.show();
+        reinforce_skip_switcher_post_show(&existing);
+        apply_sidebar_geometry(&existing, &prefs, target_width);
+        let _ = app.emit("sidebar-state-changed", expanded);
+        return Ok(());
+    }
+
+    let url = WebviewUrl::App("sidebar.html".into());
+    let builder = WebviewWindowBuilder::new(app, SIDEBAR_LABEL, url)
+        .title("Smart Sticky Notes Sidebar")
+        .inner_size(target_width, SIDEBAR_DEFAULT_HEIGHT)
+        .min_inner_size(SIDEBAR_COLLAPSED_WIDTH, 260.0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .focused(false)
+        .visible(false);
+
+    let window = builder.build().map_err(|e| e.to_string())?;
+
+    // Apply native Linux DOCK + SKIP_TASKBAR + SKIP_PAGER + STICKY hints BEFORE mapping
+    configure_sidebar_window(&window);
+
+    // Anchor flush to the right or left desktop edge on X11
+    apply_sidebar_geometry(&window, &prefs, target_width);
+
+    let _ = window.show();
+    reinforce_skip_switcher_post_show(&window);
+
+    // Closing the sidebar hides it without closing any notes or quitting the app
+    let win_clone = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win_clone.hide();
+        }
+    });
+
+    Ok(())
+}
+
+fn apply_sidebar_geometry(window: &WebviewWindow, prefs: &AppPreferences, target_width: f64) {
+    if let Some((x, y, height)) = compute_sidebar_bounds(window, prefs, target_width) {
+        let _ = window.set_size(Size::Logical(LogicalSize::new(target_width, height)));
+        if !is_wayland_session() {
+            let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
+        }
+    } else {
+        let _ = window.set_size(Size::Logical(LogicalSize::new(
+            target_width,
+            SIDEBAR_DEFAULT_HEIGHT,
+        )));
+    }
+}
+
+pub fn hide_sidebar_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
+        let _ = win.hide();
+    }
+}
+
+pub fn toggle_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+            return Ok(());
+        }
+    }
+    // Ensure sidebar_enabled is respected if user explicitly toggles it on from tray
+    if let Ok(guard) = db.lock() {
+        if let Ok(mut prefs) = guard.get_preferences() {
+            if !prefs.sidebar_enabled {
+                prefs.sidebar_enabled = true;
+                let _ = guard.save_preferences(&prefs);
+            }
+        }
+    }
+    open_sidebar_window(app, db)
+}
+
+/// Smoothly resizes & re-anchors the native Desktop Sidebar window when hovering/clicking
+/// without polling mouse coordinates in the background.
+pub fn set_sidebar_expanded(
+    app: &AppHandle,
+    db: &Arc<Mutex<Database>>,
+    expanded: bool,
+) -> Result<(), String> {
+    let prefs = db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_preferences()
+        .map_err(|e| e.to_string())?;
+
+    let effective_expanded = expanded || prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
+    let target_width = if effective_expanded {
+        prefs.sidebar_width.clamp(220, 380) as f64
+    } else {
+        SIDEBAR_COLLAPSED_WIDTH
+    };
+
+    if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
+        apply_sidebar_geometry(&win, &prefs, target_width);
+    }
+    Ok(())
+}
+
+/// Live-applies updated sidebar preferences (enabled, left/right side, width, vertical offset, pin).
+pub fn apply_sidebar_preferences(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<(), String> {
+    let prefs = db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_preferences()
+        .map_err(|e| e.to_string())?;
+
+    if !prefs.sidebar_enabled {
+        hide_sidebar_window(app);
+        return Ok(());
+    }
+
+    if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
+        let expanded = prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
+        let target_width = if expanded {
+            prefs.sidebar_width.clamp(220, 380) as f64
+        } else {
+            SIDEBAR_COLLAPSED_WIDTH
+        };
+        apply_sidebar_geometry(&win, &prefs, target_width);
+        let _ = win.show();
+        reinforce_skip_switcher_post_show(&win);
+    } else {
+        open_sidebar_window(app, db)?;
+    }
+    Ok(())
+}
+
 /// Spawns or focuses an independent native floating Linux desktop window for a sticky note.
+/// Excluded from ALT+TAB switchers via native Linux UTILITY + SKIP_TASKBAR + SKIP_PAGER hints.
 pub fn open_note_window(
     app: &AppHandle,
     db: &Arc<Mutex<Database>>,
@@ -48,9 +262,11 @@ pub fn open_note_window(
         let _ = guard.set_note_hidden(&note.id, false);
     }
 
+    // If the note already has a native window, focus & raise it instead of duplicating
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
         let _ = existing.show();
+        reinforce_skip_switcher_post_show(&existing);
         let _ = existing.set_always_on_top(note.always_on_top);
         let _ = existing.set_focus();
         let _ = app.emit("notes-changed", ());
@@ -72,15 +288,22 @@ pub fn open_note_window(
         .decorations(false)
         .transparent(true)
         .skip_taskbar(true)
-        .always_on_top(note.always_on_top);
+        .always_on_top(note.always_on_top)
+        .visible(false);
 
-    // X11 supports exact absolute screen coordinates; Wayland delegates initial placement
-    // to the compositor (GNOME Mutter / KDE KWin), avoiding protocol warnings.
+    // X11 supports exact absolute screen coordinates; Wayland delegates placement to the compositor.
     if !is_wayland_session() {
         builder = builder.position(note.x.max(0) as f64, note.y.max(0) as f64);
     }
 
     let window = builder.build().map_err(|e| e.to_string())?;
+
+    // Apply Linux UTILITY + SKIP_TASKBAR + SKIP_PAGER hints BEFORE mapping so ALT+TAB ignores it
+    configure_sticky_note_window(&window);
+
+    let _ = window.show();
+    reinforce_skip_switcher_post_show(&window);
+    let _ = window.set_focus();
 
     // Wire native OS window lifecycle events directly back into SQLite
     let db_for_events = Arc::clone(db);
@@ -95,7 +318,6 @@ pub fn open_note_window(
             }
         }
         WindowEvent::Resized(size) => {
-            // Convert physical pixels to logical pixels using current monitor scale factor
             let scale = win_for_events.scale_factor().unwrap_or(1.0);
             let logical_w = (size.width as f64 / scale).round() as i32;
             let logical_h = (size.height as f64 / scale).round() as i32;
@@ -106,7 +328,7 @@ pub fn open_note_window(
             }
         }
         WindowEvent::CloseRequested { api, .. } => {
-            // Closing a floating sticky note hides it without deleting its content!
+            // Closing a floating sticky note hides it without deleting its content
             api.prevent_close();
             let _ = win_for_events.hide();
             if let Ok(guard) = db_for_events.lock() {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod db;
+mod linux_wm;
 mod models;
 mod recurrence;
 mod tray;
@@ -209,6 +210,36 @@ fn set_note_shaded(
 }
 
 #[tauri::command]
+fn open_sidebar_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    windows::open_sidebar_window(&app, &state.db)
+}
+
+#[tauri::command]
+fn hide_sidebar_window(app: AppHandle) -> Result<(), String> {
+    windows::hide_sidebar_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_sidebar_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    windows::toggle_sidebar_window(&app, &state.db)
+}
+
+#[tauri::command]
+fn set_sidebar_expanded(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expanded: bool,
+) -> Result<(), String> {
+    windows::set_sidebar_expanded(&app, &state.db, expanded)
+}
+
+#[tauri::command]
+fn open_manager_window(app: AppHandle, tab: Option<String>) -> Result<(), String> {
+    windows::open_manager_window(&app, tab)
+}
+
+#[tauri::command]
 fn update_preferences(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -228,6 +259,9 @@ fn update_preferences(
     } else {
         let _ = autolaunch.disable();
     }
+
+    // Live-apply Desktop Sidebar geometry, side, auto-hide, pin, and enabled state
+    let _ = windows::apply_sidebar_preferences(&app, &state.db);
 
     let _ = app.emit("preferences-changed", &preferences);
     let _ = app.emit("notes-changed", ());
@@ -251,6 +285,7 @@ fn import_backup(
         guard.import_backup(backup).map_err(|e| e.to_string())?;
     }
     windows::restore_startup_windows(&app, &state.db);
+    let _ = windows::apply_sidebar_preferences(&app, &state.db);
     let _ = app.emit("notes-changed", ());
     Ok(())
 }
@@ -328,13 +363,14 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // 1. Setup Linux system tray
+            // 1. Setup Linux system tray (independent lifecycle even when main window is hidden)
             let _ = tray::setup_system_tray(&handle, Arc::clone(&db_for_setup));
 
             // 2. Register global keyboard shortcut (Ctrl+Alt+N) to spawn a floating note
             let _ = handle.global_shortcut().register("Control+Alt+N");
 
-            // 3. Honor startMinimized / --minimized flag for the Manager window
+            // 3. Honor startMinimized / --minimized flag for the Manager window ONLY;
+            //    the Desktop Sidebar and saved Sticky Notes launch independently!
             let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
             let prefs = db_for_setup
                 .lock()
@@ -347,7 +383,7 @@ fn main() {
                     let _ = main_win.hide();
                 }
 
-                // Closing the Manager window hides it to the system tray so floating notes stay alive
+                // Closing the Manager window hides it to tray without closing notes or sidebar
                 let main_clone = main_win.clone();
                 main_win.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
@@ -357,7 +393,12 @@ fn main() {
                 });
             }
 
-            // 4. Spawn all saved visible floating sticky notes directly on the Linux desktop
+            // 4. Launch the discreet Desktop Edge Sidebar (if enabled)
+            if prefs.sidebar_enabled {
+                let _ = windows::open_sidebar_window(&handle, &db_for_setup);
+            }
+
+            // 5. Spawn all saved visible floating sticky notes directly on the Linux desktop
             windows::restore_startup_windows(&handle, &db_for_setup);
 
             Ok(())
@@ -379,6 +420,11 @@ fn main() {
             hide_all_note_windows,
             toggle_note_always_on_top,
             set_note_shaded,
+            open_sidebar_window,
+            hide_sidebar_window,
+            toggle_sidebar_window,
+            set_sidebar_expanded,
+            open_manager_window,
             update_preferences,
             export_backup,
             import_backup,
