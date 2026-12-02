@@ -148,7 +148,7 @@ where
 {
     #[allow(unused_imports)]
     use gdk::prelude::*;
-    use gtk::prelude::WidgetExt;
+    use gtk::prelude::{WidgetExt, WidgetExtManual};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tauri::Emitter;

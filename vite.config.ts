@@ -7,9 +7,9 @@ export default defineConfig({
     target: ['es2021', 'chrome105', 'safari15'],
     rollupOptions: {
       input: {
-        main: path.resolve(__dirname, 'index.html'),
-        note: path.resolve(__dirname, 'note.html'),
-        sidebar: path.resolve(__dirname, 'sidebar.html'),
+        main: path.resolve(import.meta.dirname, 'index.html'),
+        note: path.resolve(import.meta.dirname, 'note.html'),
+        sidebar: path.resolve(import.meta.dirname, 'sidebar.html'),
       },
     },
   },
