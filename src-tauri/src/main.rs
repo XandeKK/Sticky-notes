@@ -11,7 +11,7 @@ mod windows;
 use db::Database;
 use models::{
     AppDataPayload, AppPreferences, BackupSnapshot, CreateNoteInput, CreateTaskInput, MonitorInfo,
-    StickyNote, SystemInfo, TaskItem, UpdateNoteInput, UpdateTaskInput,
+    SidebarGeometrySnapshot, StickyNote, SystemInfo, TaskItem, UpdateNoteInput, UpdateTaskInput,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -231,7 +231,7 @@ fn set_sidebar_expanded(
     app: AppHandle,
     state: State<'_, AppState>,
     expanded: bool,
-) -> Result<(), String> {
+) -> Result<Option<SidebarGeometrySnapshot>, String> {
     windows::set_sidebar_expanded(&app, &state.db, expanded)
 }
 

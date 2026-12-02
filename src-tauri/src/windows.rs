@@ -2,12 +2,12 @@ use crate::db::Database;
 use crate::linux_wm::{
     cleanup_window_surface, configure_sidebar_window, configure_sticky_note_window,
     describe_alt_tab_behavior, describe_sidebar_position_status, install_sidebar_native_hooks,
-    is_wayland_session, position_sidebar_window, reinforce_skip_switcher_post_show,
+    is_wayland_session, reinforce_skip_switcher_post_show, resize_and_position_sidebar_native,
 };
-use crate::models::{AppPreferences, MonitorInfo, StickyNote, SystemInfo};
+use crate::models::{AppPreferences, MonitorInfo, SidebarGeometrySnapshot, StickyNote, SystemInfo};
 use crate::plasma_wayland::PlasmaWindowRole;
 use std::env;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, Monitor, Size, WebviewUrl, WebviewWindow,
@@ -22,6 +22,10 @@ pub const SIDEBAR_DEFAULT_HEIGHT: f64 = 480.0;
 /// Tracks whether the sidebar is currently expanded so monitor changes and live preference
 /// updates preserve the user's current expanded/collapsed state.
 static SIDEBAR_EXPANDED_STATE: AtomicBool = AtomicBool::new(false);
+
+/// Monotonic sequence number for sidebar resize/reposition requests so an older queued
+/// GTK main-thread or idle pass can never override a newer expand/collapse operation.
+static SIDEBAR_RESIZE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn note_window_label(note_id: &str) -> String {
     format!("sticky-{}", note_id)
@@ -205,16 +209,20 @@ fn compute_sidebar_bounds(
     })
 }
 
-/// Applies native size and screen-edge position to the sidebar window with comprehensive
-/// diagnostic logging and anti-flicker sequencing for right-edge expansion/collapse.
+/// Applies authoritative native size and screen-edge position to the sidebar window on the GTK
+/// main thread with monotonic sequence protection (`SIDEBAR_RESIZE_SEQ`) and full diagnostic logs.
 fn apply_sidebar_geometry(
     window: &WebviewWindow,
     prefs: &AppPreferences,
-    desired_width: f64,
+    expanded: bool,
     reason: &str,
-) -> Result<String, String> {
+) -> Result<SidebarGeometrySnapshot, String> {
     let display_server = display_server_name();
     let win_scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let configured_collapsed_w = prefs.sidebar_collapsed_width.clamp(14, 64);
+    let configured_expanded_w = prefs.sidebar_width.clamp(220, 400);
+    let desired_width = effective_sidebar_width(prefs, expanded);
+    let state_label = if expanded { "expanded" } else { "collapsed" };
 
     let current_size_logical = window
         .inner_size()
@@ -222,18 +230,22 @@ fn apply_sidebar_geometry(
         .map(|s| (s.width as f64 / win_scale, s.height as f64 / win_scale));
     let current_pos_physical = window.outer_position().ok().map(|p| (p.x, p.y));
 
+    let cur_w = current_size_logical.map(|(w, _)| w).unwrap_or(0.0);
+    let cur_h = current_size_logical.map(|(_, h)| h).unwrap_or(0.0);
+    let actual_width_before = cur_w.round() as i32;
+
     let Some(bounds) = compute_sidebar_bounds(window, prefs, desired_width) else {
         let msg = "Unable to resolve active monitor for sidebar positioning.".to_string();
         eprintln!("[sidebar-pos] ERROR ({}): {}", reason, msg);
-        let _ = window.set_size(Size::Logical(LogicalSize::new(
-            desired_width,
-            SIDEBAR_DEFAULT_HEIGHT,
-        )));
+        let fallback_size = Size::Logical(LogicalSize::new(desired_width, SIDEBAR_DEFAULT_HEIGHT));
+        let _ = window.set_min_size(Some(fallback_size));
+        let _ = window.set_max_size(Some(fallback_size));
+        let _ = window.set_size(fallback_size);
         return Err(msg);
     };
 
-    let cur_w = current_size_logical.map(|(w, _)| w).unwrap_or(0.0);
-    let cur_h = current_size_logical.map(|(_, h)| h).unwrap_or(0.0);
+    let seq = SIDEBAR_RESIZE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+
     let cur_pos_str = current_pos_physical
         .map(|(px, py)| {
             format!(
@@ -247,8 +259,10 @@ fn apply_sidebar_geometry(
         .unwrap_or_else(|| "unavailable (Wayland xdg-shell does not expose global pos)".to_string());
 
     eprintln!(
-        "[sidebar-pos] ({}) display={} | monitor='{}' (idx={}, primary={}) physical={}x{}@({},{}) logical={}x{}@({},{}) scale={:.2} | sidebar current={:.0}x{:.0} @ {} -> target={:.0}x{:.0} @ ({},{}) [edge={}, hAlign={}, vAlign={}, edgeOffset={}, vOffset={}]",
+        "[sidebar-pos] seq={} ({}) state={} | display={} | monitor='{}' (idx={}, primary={}) physical={}x{}@({},{}) logical={}x{}@({},{}) scale={:.2} | cfgCollapsed={}px cfgExpanded={}px | before={:.0}x{:.0} @ {} -> target={:.0}x{:.0} @ ({},{}) [edge={}, hAlign={}, vAlign={}, edgeOffset={}, vOffset={}]",
+        seq,
         reason,
+        state_label,
         display_server,
         bounds.monitor.name,
         bounds.monitor.index,
@@ -262,6 +276,8 @@ fn apply_sidebar_geometry(
         bounds.monitor.logical_x,
         bounds.monitor.logical_y,
         bounds.monitor.scale_factor,
+        configured_collapsed_w,
+        configured_expanded_w,
         cur_w,
         cur_h,
         cur_pos_str,
@@ -276,45 +292,32 @@ fn apply_sidebar_geometry(
         prefs.sidebar_vertical_offset,
     );
 
-    let is_right_edge = prefs.sidebar_position != "left";
-    let widening = bounds.target_width > cur_w + 1.0;
-    let shrinking = bounds.target_width + 1.0 < cur_w;
+    resize_and_position_sidebar_native(
+        window,
+        bounds.target_width,
+        bounds.target_height,
+        bounds.target_x,
+        bounds.target_y,
+        expanded,
+        configured_collapsed_w,
+        configured_expanded_w,
+        seq,
+        &SIDEBAR_RESIZE_SEQ,
+        reason.to_string(),
+    );
 
-    // Anti-flicker sequencing on the right screen edge:
-    // - When widening (e.g. 44px -> 280px), widen FIRST so the mouse cursor inside the right
-    //   activation strip stays inside the window, then shift `x` left to anchor flush to the edge.
-    // - When shrinking (280px -> 44px), shift `x` right FIRST, then shrink width.
-    let pos_result = if is_right_edge && widening {
-        let _ = window.set_size(Size::Logical(LogicalSize::new(
-            bounds.target_width,
-            bounds.target_height,
-        )));
-        position_sidebar_window(window, bounds.target_x, bounds.target_y)
-    } else if is_right_edge && shrinking {
-        let res = position_sidebar_window(window, bounds.target_x, bounds.target_y);
-        let _ = window.set_size(Size::Logical(LogicalSize::new(
-            bounds.target_width,
-            bounds.target_height,
-        )));
-        res
-    } else {
-        let _ = window.set_size(Size::Logical(LogicalSize::new(
-            bounds.target_width,
-            bounds.target_height,
-        )));
-        position_sidebar_window(window, bounds.target_x, bounds.target_y)
-    };
-
-    match &pos_result {
-        Ok(detail) => {
-            eprintln!("[sidebar-pos] Positioning SUCCESS ({}): {}", reason, detail);
-        }
-        Err(err) => {
-            eprintln!("[sidebar-pos] Positioning FAILED ({}): {}", reason, err);
-        }
-    }
-
-    pos_result
+    Ok(SidebarGeometrySnapshot {
+        expanded,
+        configured_collapsed_width: configured_collapsed_w,
+        configured_expanded_width: configured_expanded_w,
+        actual_width_before,
+        target_width: bounds.target_width.round() as i32,
+        target_height: bounds.target_height.round() as i32,
+        target_x: bounds.target_x,
+        target_y: bounds.target_y,
+        seq,
+        position_status: describe_sidebar_position_status(),
+    })
 }
 
 /// Opens or focuses the Main Notes Manager window and optionally navigates to a specific tab.
@@ -351,17 +354,22 @@ pub fn open_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result
     if let Some(existing) = app.get_webview_window(SIDEBAR_LABEL) {
         let _ = existing.show();
         reinforce_skip_switcher_post_show(&existing, PlasmaWindowRole::Sidebar);
-        let _ = apply_sidebar_geometry(&existing, &prefs, target_width, "open_existing_sidebar");
+        let _ = apply_sidebar_geometry(&existing, &prefs, expanded, "open_existing_sidebar");
         let _ = app.emit("sidebar-state-changed", expanded);
         return Ok(());
     }
 
     let url = WebviewUrl::App("sidebar.html".into());
+    // NOTE: Keep `.resizable(true)` with matching `min_inner_size == max_inner_size == target`.
+    // On GTK3 Wayland, `gtk_window_set_resizable(FALSE)` causes `gtk_window_resize()` to be
+    // ignored when shrinking a window back down to the collapsed strip width, whereas matching
+    // min/max xdg_toplevel bounds lock out user dragging while letting programmatic shrinks work.
     let mut builder = WebviewWindowBuilder::new(app, SIDEBAR_LABEL, url)
         .title("Smart Sticky Notes Sidebar")
         .inner_size(target_width, SIDEBAR_DEFAULT_HEIGHT)
-        .min_inner_size(SIDEBAR_MIN_COLLAPSED_WIDTH, 240.0)
-        .resizable(false)
+        .min_inner_size(target_width, SIDEBAR_DEFAULT_HEIGHT)
+        .max_inner_size(target_width, SIDEBAR_DEFAULT_HEIGHT)
+        .resizable(true)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -382,7 +390,7 @@ pub fn open_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result
 
     // Compute and queue/apply initial screen-edge position before mapping so KWin places
     // the sidebar directly at the chosen edge on its very first frame.
-    let _ = apply_sidebar_geometry(&window, &prefs, target_width, "initial_sidebar_launch");
+    let _ = apply_sidebar_geometry(&window, &prefs, expanded, "initial_sidebar_launch");
 
     let _ = window.show();
     reinforce_skip_switcher_post_show(&window, PlasmaWindowRole::Sidebar);
@@ -444,12 +452,13 @@ pub fn toggle_sidebar_window(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Resu
     open_sidebar_window(app, db)
 }
 
-/// Smoothly resizes & re-anchors the native Desktop Sidebar window when hovering/clicking/collapsing.
+/// Resizes & re-anchors the native Desktop Sidebar window when hovering/clicking/collapsing.
+/// Returns the authoritative `SidebarGeometrySnapshot` so the frontend CSS stays 100% synced.
 pub fn set_sidebar_expanded(
     app: &AppHandle,
     db: &Arc<Mutex<Database>>,
     expanded: bool,
-) -> Result<(), String> {
+) -> Result<Option<SidebarGeometrySnapshot>, String> {
     let prefs = db
         .lock()
         .map_err(|e| e.to_string())?
@@ -458,7 +467,6 @@ pub fn set_sidebar_expanded(
 
     let effective_expanded = expanded || prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
     SIDEBAR_EXPANDED_STATE.store(effective_expanded, Ordering::SeqCst);
-    let target_width = effective_sidebar_width(&prefs, effective_expanded);
 
     if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
         let reason = if effective_expanded {
@@ -466,9 +474,10 @@ pub fn set_sidebar_expanded(
         } else {
             "sidebar_collapse"
         };
-        let _ = apply_sidebar_geometry(&win, &prefs, target_width, reason);
+        let snapshot = apply_sidebar_geometry(&win, &prefs, effective_expanded, reason)?;
+        return Ok(Some(snapshot));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Recalculates and re-applies the native sidebar screen position and dimensions immediately.
@@ -490,10 +499,10 @@ pub fn reposition_sidebar_window(
 
     let expanded =
         SIDEBAR_EXPANDED_STATE.load(Ordering::SeqCst) || prefs.sidebar_pinned || !prefs.sidebar_auto_hide;
-    let target_width = effective_sidebar_width(&prefs, expanded);
 
     if let Some(win) = app.get_webview_window(SIDEBAR_LABEL) {
-        apply_sidebar_geometry(&win, &prefs, target_width, reason)
+        let snapshot = apply_sidebar_geometry(&win, &prefs, expanded, reason)?;
+        Ok(snapshot.position_status)
     } else {
         open_sidebar_window(app, db)?;
         Ok(describe_sidebar_position_status())
@@ -521,8 +530,7 @@ pub fn apply_sidebar_preferences(app: &AppHandle, db: &Arc<Mutex<Database>>) -> 
             SIDEBAR_EXPANDED_STATE.load(Ordering::SeqCst)
         };
         SIDEBAR_EXPANDED_STATE.store(expanded, Ordering::SeqCst);
-        let target_width = effective_sidebar_width(&prefs, expanded);
-        let _ = apply_sidebar_geometry(&win, &prefs, target_width, "preferences_updated");
+        let _ = apply_sidebar_geometry(&win, &prefs, expanded, "preferences_updated");
         let _ = win.show();
         reinforce_skip_switcher_post_show(&win, PlasmaWindowRole::Sidebar);
     } else {

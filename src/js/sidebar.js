@@ -19,7 +19,13 @@ const pinBtn = document.getElementById('btn-sidebar-pin');
 
 let collapseTimer = null;
 let resizeGuardUntil = 0;
-let isSyncingNativeSize = false;
+
+// Race-free native resize state machine (never drops a collapse/expand request)
+let desiredExpanded = false;
+let lastSyncedExpanded = null;
+let syncInFlight = false;
+let pendingSync = false;
+let transitionSeq = 0;
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -30,9 +36,25 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function nextFrame() {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
 function getAutoHideDelayMs() {
   const raw = Number(state.preferences.sidebarAutoHideDelayMs ?? 450);
   return Math.max(150, Math.min(2000, Number.isFinite(raw) ? raw : 450));
+}
+
+function getConfiguredDimensions() {
+  const collapsedWidth = Math.max(
+    14,
+    Math.min(64, Math.round(Number(state.preferences.sidebarCollapsedWidth ?? 44)))
+  );
+  const expandedWidth = Math.max(
+    220,
+    Math.min(400, Math.round(Number(state.preferences.sidebarWidth ?? 280)))
+  );
+  return { collapsedWidth, expandedWidth };
 }
 
 function isPinnedOrAlwaysOpen() {
@@ -74,8 +96,16 @@ function applyAppearance() {
     p.sidebarHorizontalAlign === 'floating' || Number(p.sidebarEdgeOffset || 0) > 0
       ? 'floating'
       : 'edge';
-  const collapsedWidth = Math.max(14, Math.min(64, Number(p.sidebarCollapsedWidth ?? 44)));
+  const { collapsedWidth, expandedWidth } = getConfiguredDimensions();
+  const shouldBeExpanded = state.expanded || isPinnedOrAlwaysOpen();
+  const activeWidth = shouldBeExpanded ? expandedWidth : collapsedWidth;
 
+  // Synchronize CSS dimensions strictly with the authoritative native window dimensions
+  document.documentElement.style.setProperty('--sidebar-collapsed-width', `${collapsedWidth}px`);
+  document.documentElement.style.setProperty('--sidebar-expanded-width', `${expandedWidth}px`);
+  document.documentElement.style.setProperty('--sidebar-active-width', `${activeWidth}px`);
+
+  document.body.setAttribute('data-side', side);
   shellEl.setAttribute('data-side', side);
   shellEl.setAttribute('data-align', align);
   shellEl.classList.toggle('compact-strip', collapsedWidth < 36);
@@ -89,7 +119,6 @@ function applyAppearance() {
   const opacity = p.windowTransparency ? Number(p.sidebarOpacity ?? 0.94) : 1;
   shellEl.style.opacity = String(Math.max(0.65, Math.min(1, opacity)));
 
-  const shouldBeExpanded = state.expanded || isPinnedOrAlwaysOpen();
   shellEl.classList.toggle('expanded', shouldBeExpanded);
   shellEl.classList.toggle('collapsed', !shouldBeExpanded);
   pinBtn.classList.toggle('active', Boolean(p.sidebarPinned));
@@ -187,28 +216,80 @@ function cancelCollapseTimer(reason) {
   }
 }
 
+/**
+ * Serialized, race-free native resize reconciler.
+ * Guarantees that rapid mouse enter/leave events NEVER drop a collapse or expand IPC call,
+ * and an older collapse can NEVER override a newer expand.
+ */
+async function syncDesiredNativeState(trigger) {
+  pendingSync = true;
+  if (syncInFlight) {
+    api.logSidebarEvent(
+      'native-resize-queued',
+      `trigger=${trigger}, desired=${desiredExpanded ? 'expanded' : 'collapsed'}`
+    );
+    return;
+  }
+
+  syncInFlight = true;
+  try {
+    while (pendingSync) {
+      pendingSync = false;
+      const targetExpanded = desiredExpanded || isPinnedOrAlwaysOpen();
+      const seq = ++transitionSeq;
+      const { collapsedWidth, expandedWidth } = getConfiguredDimensions();
+      const targetWidth = targetExpanded ? expandedWidth : collapsedWidth;
+      const viewportBefore = Math.round(window.innerWidth);
+
+      api.logSidebarEvent(
+        targetExpanded ? 'native-expand-request' : 'native-collapse-request',
+        `seq=${seq}, trigger=${trigger}, state=${targetExpanded ? 'expanded' : 'collapsed'}, cfgCollapsed=${collapsedWidth}px, cfgExpanded=${expandedWidth}px, viewportBefore=${viewportBefore}px, targetWidth=${targetWidth}px`
+      );
+
+      // Guard against synthetic Wayland/GTK pointer-leave glitches emitted during native resize
+      resizeGuardUntil = Date.now() + (targetExpanded ? 260 : 180);
+
+      const snapshot = await api.setSidebarExpanded(targetExpanded);
+      lastSyncedExpanded = targetExpanded;
+
+      // Only reveal/update DOM if this transition wasn't superseded by a newer expand/collapse
+      if (desiredExpanded === targetExpanded || isPinnedOrAlwaysOpen()) {
+        state.expanded = targetExpanded;
+        applyAppearance();
+      }
+
+      api.logSidebarEvent(
+        'native-resize-dispatched',
+        `seq=${seq}, state=${targetExpanded ? 'expanded' : 'collapsed'}, snapshot=${snapshot ? JSON.stringify(snapshot) : 'none'}, viewportNow=${Math.round(window.innerWidth)}px`
+      );
+
+      // If desiredExpanded flipped while awaiting Rust, loop once more to converge immediately
+      if ((desiredExpanded || isPinnedOrAlwaysOpen()) !== lastSyncedExpanded) {
+        pendingSync = true;
+      }
+    }
+  } finally {
+    syncInFlight = false;
+  }
+}
+
 async function expandSidebar(trigger = 'hover') {
   cancelCollapseTimer(`expand:${trigger}`);
-  if (state.expanded) return;
+  const { collapsedWidth, expandedWidth } = getConfiguredDimensions();
+  if (desiredExpanded && state.expanded && lastSyncedExpanded === true) {
+    return;
+  }
 
-  state.expanded = true;
-  // Guard against synthetic Wayland/GTK pointer-leave events emitted while native window resizes
+  desiredExpanded = true;
   resizeGuardUntil = Date.now() + 260;
-  applyAppearance();
 
   api.logSidebarEvent(
     'sidebar-expand',
-    `trigger=${trigger}, targetWidth=${state.preferences.sidebarWidth}px`
+    `trigger=${trigger}, cfgCollapsed=${collapsedWidth}px, cfgExpanded=${expandedWidth}px, viewportBefore=${Math.round(window.innerWidth)}px`
   );
 
-  if (!isSyncingNativeSize) {
-    isSyncingNativeSize = true;
-    try {
-      await api.setSidebarExpanded(true);
-    } finally {
-      isSyncingNativeSize = false;
-    }
-  }
+  // Resize & reposition native window FIRST, then reveal content inside the expanded window
+  await syncDesiredNativeState(`expand:${trigger}`);
 }
 
 async function collapseSidebar(trigger = 'auto-hide-timer') {
@@ -218,26 +299,34 @@ async function collapseSidebar(trigger = 'auto-hide-timer') {
     api.logSidebarEvent('collapse-aborted', 'pointer still inside sidebar');
     return;
   }
-  if (!state.expanded) return;
+  if (!desiredExpanded && !state.expanded && lastSyncedExpanded === false) {
+    return;
+  }
 
+  const { collapsedWidth, expandedWidth } = getConfiguredDimensions();
+  desiredExpanded = false;
   state.expanded = false;
   state.clickLocked = false;
-  resizeGuardUntil = Date.now() + 220;
+  resizeGuardUntil = Date.now() + 180;
+
+  // 1. Hide expanded content FIRST (`display: none`) so WebKitGTK drops its minimum width request
+  //    down to `collapsedWidth` before the native GTK/Wayland window shrinks.
   applyAppearance();
+  await nextFrame();
+
+  // If the mouse re-entered during the 1-frame layout flush, abort collapse immediately!
+  if (desiredExpanded || isPinnedOrAlwaysOpen() || (state.pointerInside && trigger !== 'manual')) {
+    api.logSidebarEvent('collapse-aborted-after-frame', 'newer expand or pointer re-entry detected');
+    return;
+  }
 
   api.logSidebarEvent(
     'sidebar-collapse',
-    `trigger=${trigger}, targetCollapsedWidth=${state.preferences.sidebarCollapsedWidth}px`
+    `trigger=${trigger}, cfgCollapsed=${collapsedWidth}px, cfgExpanded=${expandedWidth}px, viewportBefore=${Math.round(window.innerWidth)}px`
   );
 
-  if (!isSyncingNativeSize) {
-    isSyncingNativeSize = true;
-    try {
-      await api.setSidebarExpanded(false);
-    } finally {
-      isSyncingNativeSize = false;
-    }
-  }
+  // 2. Shrink & reposition the actual native Tauri/GTK/Wayland window to `collapsedWidth`
+  await syncDesiredNativeState(`collapse:${trigger}`);
 }
 
 function scheduleAutoCollapse(source) {
@@ -249,9 +338,10 @@ function scheduleAutoCollapse(source) {
   const now = Date.now();
   const delayMs = getAutoHideDelayMs();
 
-  // If a Wayland/GTK resize just happened, ignore transient leave glitches during the guard window
-  // by adding the remaining guard time rather than flickering immediately.
-  const effectiveDelay = now < resizeGuardUntil ? Math.max(delayMs, resizeGuardUntil - now + 180) : delayMs;
+  // If a Wayland/GTK resize just happened, give the pointer enough time to settle instead of
+  // either flickering immediately OR permanently dropping a real mouse exit.
+  const effectiveDelay =
+    now < resizeGuardUntil ? Math.max(delayMs, resizeGuardUntil - now + 180) : delayMs;
 
   if (collapseTimer !== null) {
     clearTimeout(collapseTimer);
@@ -273,26 +363,19 @@ function handlePointerEnter(source) {
   cancelCollapseTimer(`enter:${source}`);
   api.logSidebarEvent(
     'hover-enter',
-    `source=${source}, expanded=${state.expanded}, expandOnHover=${state.preferences.sidebarExpandOnHover}`
+    `source=${source}, expanded=${state.expanded}, desired=${desiredExpanded}, expandOnHover=${state.preferences.sidebarExpandOnHover}`
   );
-  if (state.preferences.sidebarExpandOnHover && !state.expanded) {
+  if (state.preferences.sidebarExpandOnHover && (!state.expanded || !desiredExpanded)) {
     expandSidebar(`hover:${source}`);
   }
 }
 
 function handlePointerLeave(source) {
-  // Suppress spurious Wayland/GTK synthetic leaves during active native resize transitions
-  if (Date.now() < resizeGuardUntil) {
-    api.logSidebarEvent(
-      'hover-leave-ignored-during-resize',
-      `source=${source}, remainingGuardMs=${resizeGuardUntil - Date.now()}`
-    );
-    return;
-  }
+  const inGuard = Date.now() < resizeGuardUntil;
   state.pointerInside = false;
   api.logSidebarEvent(
-    'hover-leave',
-    `source=${source}, expanded=${state.expanded}, pinned=${state.preferences.sidebarPinned}, clickLocked=${state.clickLocked}`
+    inGuard ? 'hover-leave-during-resize-guard' : 'hover-leave',
+    `source=${source}, expanded=${state.expanded}, desired=${desiredExpanded}, pinned=${state.preferences.sidebarPinned}, clickLocked=${state.clickLocked}`
   );
   scheduleAutoCollapse(source);
 }
@@ -305,9 +388,11 @@ async function refreshData() {
   state.preferences = { ...DEFAULT_PREFERENCES, ...(data.preferences || {}) };
 
   if (isPinnedOrAlwaysOpen()) {
+    desiredExpanded = true;
     state.expanded = true;
+    lastSyncedExpanded = true;
     cancelCollapseTimer('pinned-or-autohide-disabled');
-  } else if (!state.pointerInside && !state.clickLocked && state.expanded) {
+  } else if (!state.pointerInside && !state.clickLocked && (state.expanded || desiredExpanded)) {
     // User just enabled auto-hide or unpinned from Settings while mouse is outside
     scheduleAutoCollapse('preferences-changed');
   }
@@ -322,6 +407,14 @@ shellEl.addEventListener('pointerenter', () => {
   if (!state.pointerInside) handlePointerEnter('dom-pointerenter');
 });
 
+// Recover pointerInside immediately if a synthetic Wayland resize-leave fired while cursor stayed inside
+shellEl.addEventListener('pointermove', () => {
+  if (!state.pointerInside) {
+    state.pointerInside = true;
+    cancelCollapseTimer('pointermove-inside');
+  }
+});
+
 shellEl.addEventListener('mouseleave', (e) => {
   if (e.relatedTarget && shellEl.contains(e.relatedTarget)) return;
   handlePointerLeave('dom-mouseleave');
@@ -331,7 +424,7 @@ shellEl.addEventListener('mouseleave', (e) => {
 shellEl.addEventListener('pointerdown', () => {
   state.pointerInside = true;
   cancelCollapseTimer('pointerdown');
-  if (!state.expanded) {
+  if (!state.expanded || !desiredExpanded) {
     state.clickLocked = true;
     expandSidebar('click-shell');
   } else {
@@ -435,7 +528,9 @@ pinBtn.addEventListener('click', async () => {
   const nextPinned = !state.preferences.sidebarPinned;
   state.preferences = { ...state.preferences, sidebarPinned: nextPinned };
   if (nextPinned) {
+    desiredExpanded = true;
     state.expanded = true;
+    lastSyncedExpanded = true;
     cancelCollapseTimer('pinned');
   } else {
     state.clickLocked = false;
@@ -476,6 +571,20 @@ document.querySelectorAll('.cadence-btn').forEach((btn) => {
       handlePointerEnter('gtk-native');
     } else if (kind === 'leave') {
       handlePointerLeave('gtk-native');
+    }
+  });
+
+  // Authoritative confirmation from Rust/GTK after native resize + edge positioning completes
+  await onAppEvent('sidebar-geometry-synced', (info) => {
+    if (!info || typeof info !== 'object') return;
+    const isExp = Boolean(info.expanded);
+    lastSyncedExpanded = isExp;
+    if (desiredExpanded === isExp || isPinnedOrAlwaysOpen()) {
+      state.expanded = isExp;
+      if (typeof info.targetWidth === 'number' && info.targetWidth > 0) {
+        document.documentElement.style.setProperty('--sidebar-active-width', `${info.targetWidth}px`);
+      }
+      applyAppearance();
     }
   });
 

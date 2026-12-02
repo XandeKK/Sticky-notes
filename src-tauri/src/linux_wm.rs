@@ -271,6 +271,243 @@ pub fn position_sidebar_window(window: &WebviewWindow, x: i32, y: i32) -> Result
         .map_err(|e| format!("Native set_position({}, {}) failed: {}", x, y, e))
 }
 
+/// Authoritative native resize + edge-positioning pass for the sidebar window on Linux (GTK3 / Wayland & X11).
+///
+/// Root cause addressed:
+/// - On GTK3 + KDE Plasma Wayland, a non-resizable `GtkApplicationWindow` holding a `WebKitWebView`
+///   retains the previous expanded `size_request` / geometry bounds when collapsing (`280px -> 44px`),
+///   causing `window.set_size()` alone to leave the native window partially expanded.
+/// - Moving a right-edge window to `mon_w - collapsed_w` BEFORE shrinking also causes KWin to clamp
+///   the wider window inward and never apply the collapsed edge coordinate after shrinking.
+///
+/// This helper executes on the GTK main thread, guarded by `latest_seq` so stale transitions never
+/// override newer ones:
+/// 1. Resets child widget minimum size requests (`1x1`) when shrinking so GTK3/WebKitGTK can shrink
+///    all the way down to the configured `collapsed_width` (e.g. `14px..64px`).
+/// 2. Updates Tauri min/max bounds in the safe order (lower min before max on shrink; raise max
+///    before min on expand) and calls `gtk_win.set_size_request`, `set_default_size`, `resize`,
+///    and `queue_resize`.
+/// 3. Applies native screen-edge positioning (`org_kde_plasma_surface.set_position` on Wayland,
+///    `set_position` on X11) AFTER resizing so KWin anchors the actual target width cleanly.
+/// 4. Schedules a single `idle_add_local_once` verification pass after GTK finishes layout/commit
+///    to log the actual native width after resizing and re-enforce size + position if GTK/KWin lagged.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn resize_and_position_sidebar_native(
+    window: &WebviewWindow,
+    target_w: f64,
+    target_h: f64,
+    target_x: i32,
+    target_y: i32,
+    expanded: bool,
+    configured_collapsed_w: i32,
+    configured_expanded_w: i32,
+    seq: u64,
+    latest_seq: &'static std::sync::atomic::AtomicU64,
+    reason: String,
+) {
+    use gtk::prelude::{ContainerExt, GtkWindowExt, WidgetExt};
+    use std::sync::atomic::Ordering;
+    use tauri::{Emitter, LogicalSize, Size};
+
+    fn clear_child_size_requests(widget: &gtk::Widget) {
+        use gtk::prelude::{Cast, ContainerExt, WidgetExt};
+        widget.set_size_request(1, 1);
+        if let Ok(container) = widget.clone().downcast::<gtk::Container>() {
+            for child in container.children() {
+                clear_child_size_requests(&child);
+            }
+        }
+    }
+
+    let target_w_i32 = target_w.round().max(14.0) as i32;
+    let target_h_i32 = target_h.round().max(180.0) as i32;
+    let state_label = if expanded { "expanded" } else { "collapsed" };
+
+    let win_main = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        if latest_seq.load(Ordering::SeqCst) != seq {
+            eprintln!(
+                "[sidebar-resize] seq={} skipped on main thread (superseded by seq={})",
+                seq,
+                latest_seq.load(Ordering::SeqCst)
+            );
+            return;
+        }
+
+        let scale = win_main.scale_factor().unwrap_or(1.0).max(0.5);
+        let tauri_before = win_main
+            .inner_size()
+            .ok()
+            .map(|s| ((s.width as f64 / scale).round() as i32, (s.height as f64 / scale).round() as i32));
+
+        let gtk_win_opt = win_main.gtk_window().ok();
+        let gtk_before = gtk_win_opt.as_ref().map(|g| g.size());
+        let actual_before_w = gtk_before
+            .map(|(w, _)| w)
+            .or_else(|| tauri_before.map(|(w, _)| w))
+            .unwrap_or(0);
+        let shrinking = target_w_i32 < actual_before_w;
+
+        eprintln!(
+            "[sidebar-resize] seq={} START ({}) | state={} | cfgCollapsed={}px cfgExpanded={}px | before: gtk={:?} tauriLogical={:?} | target={}x{} @ ({},{}) | shrinking={}",
+            seq,
+            reason,
+            state_label,
+            configured_collapsed_w,
+            configured_expanded_w,
+            gtk_before,
+            tauri_before,
+            target_w_i32,
+            target_h_i32,
+            target_x,
+            target_y,
+            shrinking,
+        );
+
+        let logical_target = Size::Logical(LogicalSize::new(target_w_i32 as f64, target_h_i32 as f64));
+
+        // 1. Recursively clear child widget minimum size requests (GtkBox + WebKitWebView)
+        //    so GTK3/WebKitGTK never clamps the top-level window above `target_w_i32`.
+        if let Some(ref gtk_win) = gtk_win_opt {
+            for child in gtk_win.children() {
+                clear_child_size_requests(&child);
+            }
+        }
+
+        // 2. Apply Tauri min/max bounds in safe order so min_size never transiently exceeds max_size.
+        if shrinking {
+            let _ = win_main.set_min_size(Some(logical_target));
+            let _ = win_main.set_max_size(Some(logical_target));
+        } else {
+            let _ = win_main.set_max_size(Some(logical_target));
+            let _ = win_main.set_min_size(Some(logical_target));
+        }
+        let _ = win_main.set_size(logical_target);
+
+        // 3. Enforce exact GTK3 top-level size directly on the GTK main thread so GTK immediately
+        //    commits the new Wayland xdg_toplevel surface size.
+        if let Some(ref gtk_win) = gtk_win_opt {
+            gtk_win.set_size_request(target_w_i32, target_h_i32);
+            gtk_win.set_default_size(target_w_i32, target_h_i32);
+            gtk_win.resize(target_w_i32, target_h_i32);
+            gtk_win.queue_resize();
+        }
+
+        // 4. Position the native window AFTER updating its dimensions so KWin receives the exact
+        //    edge coordinate matching `target_w_i32` (never clamping an old wider frame).
+        let pos_res = position_sidebar_window(&win_main, target_x, target_y);
+        match &pos_res {
+            Ok(detail) => eprintln!("[sidebar-resize] seq={} pos pass-1 OK: {}", seq, detail),
+            Err(err) => eprintln!("[sidebar-resize] seq={} pos pass-1 ERR: {}", seq, err),
+        }
+
+        // 5. Post-layout idle verification & re-enforcement pass (runs once GTK commits the frame).
+        let win_idle = win_main.clone();
+        let reason_idle = reason.clone();
+        gtk::glib::idle_add_local_once(move || {
+            if latest_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
+
+            let mut gtk_after = None;
+            if let Ok(gtk_win) = win_idle.gtk_window() {
+                let (cur_w, cur_h) = gtk_win.size();
+                if (cur_w - target_w_i32).abs() > 1 || (cur_h - target_h_i32).abs() > 1 {
+                    eprintln!(
+                        "[sidebar-resize] seq={} idle corrective resize: gtk currently {}x{}, forcing {}x{}",
+                        seq, cur_w, cur_h, target_w_i32, target_h_i32
+                    );
+                    for child in gtk_win.children() {
+                        clear_child_size_requests(&child);
+                    }
+                    if target_w_i32 < cur_w {
+                        let _ = win_idle.set_min_size(Some(logical_target));
+                        let _ = win_idle.set_max_size(Some(logical_target));
+                    } else {
+                        let _ = win_idle.set_max_size(Some(logical_target));
+                        let _ = win_idle.set_min_size(Some(logical_target));
+                    }
+                    let _ = win_idle.set_size(logical_target);
+                    gtk_win.set_size_request(target_w_i32, target_h_i32);
+                    gtk_win.set_default_size(target_w_i32, target_h_i32);
+                    gtk_win.resize(target_w_i32, target_h_i32);
+                    gtk_win.queue_resize();
+                }
+                gtk_after = Some(gtk_win.size());
+            }
+
+            // Re-send native Wayland/X11 edge position once the resized buffer is allocated so
+            // KWin always locks the collapsed/expanded surface flush to the configured edge.
+            let pos_idle = position_sidebar_window(&win_idle, target_x, target_y);
+
+            let scale_after = win_idle.scale_factor().unwrap_or(1.0).max(0.5);
+            let tauri_after = win_idle.inner_size().ok().map(|s| {
+                (
+                    (s.width as f64 / scale_after).round() as i32,
+                    (s.height as f64 / scale_after).round() as i32,
+                )
+            });
+            let actual_after_w = gtk_after
+                .map(|(w, _)| w)
+                .or_else(|| tauri_after.map(|(w, _)| w))
+                .unwrap_or(target_w_i32);
+
+            eprintln!(
+                "[sidebar-resize] seq={} COMPLETE ({}) | state={} | before={}px target={}px after={}px (gtk={:?}, tauriLogical={:?}, matched={}) | pos=({},{}) result={:?}",
+                seq,
+                reason_idle,
+                state_label,
+                actual_before_w,
+                target_w_i32,
+                actual_after_w,
+                gtk_after,
+                tauri_after,
+                (actual_after_w - target_w_i32).abs() <= 1,
+                target_x,
+                target_y,
+                pos_idle,
+            );
+
+            let _ = win_idle.emit(
+                "sidebar-geometry-synced",
+                serde_json::json!({
+                    "expanded": expanded,
+                    "actualWidth": actual_after_w,
+                    "targetWidth": target_w_i32,
+                    "targetHeight": target_h_i32,
+                    "targetX": target_x,
+                    "targetY": target_y,
+                    "seq": seq
+                }),
+            );
+        });
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub fn resize_and_position_sidebar_native(
+    window: &WebviewWindow,
+    target_w: f64,
+    target_h: f64,
+    target_x: i32,
+    target_y: i32,
+    _expanded: bool,
+    _configured_collapsed_w: i32,
+    _configured_expanded_w: i32,
+    _seq: u64,
+    _latest_seq: &'static std::sync::atomic::AtomicU64,
+    _reason: String,
+) {
+    use tauri::{LogicalSize, Size};
+    let size = Size::Logical(LogicalSize::new(target_w, target_h));
+    let _ = window.set_min_size(Some(size));
+    let _ = window.set_max_size(Some(size));
+    let _ = window.set_size(size);
+    let _ = position_sidebar_window(window, target_x, target_y);
+}
+
 /// Configures native Linux window behavior for an individual Sticky Note (`sticky-*`):
 /// - **Wayland (KDE Plasma 6.8+)**: Installs GTK3 Wayland lifecycle hooks to associate the real
 ///   `wl_surface` with `org_kde_plasma_shell` and send `set_skip_taskbar(1)` + `set_skip_switcher(1)`.

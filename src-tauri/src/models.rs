@@ -261,3 +261,18 @@ pub struct SystemInfo {
     pub sidebar_position_status: String,
     pub monitors: Vec<MonitorInfo>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarGeometrySnapshot {
+    pub expanded: bool,
+    pub configured_collapsed_width: i32,
+    pub configured_expanded_width: i32,
+    pub actual_width_before: i32,
+    pub target_width: i32,
+    pub target_height: i32,
+    pub target_x: i32,
+    pub target_y: i32,
+    pub seq: u64,
+    pub position_status: String,
+}
