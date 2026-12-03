@@ -12,6 +12,7 @@
 
 html,
 body.mobile-body {
+  height: 100%;
   height: var(--vvh);
   width: 100%;
   max-width: 100%;
@@ -29,7 +30,9 @@ body.mobile-body {
 .mobile-shell {
   display: flex;
   flex-direction: column;
+  height: 100%;
   height: var(--vvh);
+  max-height: var(--vvh);
   width: 100%;
   max-width: 100%;
   overflow: hidden;
@@ -139,15 +142,30 @@ body.mobile-body {
    Main Scrollable Content Area
    ============================================================================ */
 .mobile-main {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
-  padding: 14px 16px 20px;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+  scroll-padding-bottom: 24px;
+  padding: 14px 16px 24px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.mobile-main:not(.editor-mode) > * {
+  flex-shrink: 0;
+}
+
+.mobile-main.settings-mode {
+  padding: 14px 16px 32px;
+}
+
+body.keyboard-open .mobile-main:not(.editor-mode) {
+  padding-bottom: calc(28px + var(--safe-bottom));
 }
 
 .mobile-main.editor-mode {
@@ -740,6 +758,7 @@ body.keyboard-open .m-add-task-bar {
 
 .mobile-nav {
   flex-shrink: 0;
+  position: relative;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   min-height: calc(58px + var(--safe-bottom));
@@ -772,10 +791,30 @@ body.keyboard-open .mobile-fab-bar {
   display: none !important;
 }
 
+@media (orientation: landscape) and (max-height: 500px) {
+  .mobile-header {
+    min-height: calc(44px + var(--safe-top));
+  }
+
+  .mobile-nav {
+    min-height: calc(48px + var(--safe-bottom));
+  }
+
+  .nav-tab {
+    min-height: 46px;
+    gap: 2px;
+  }
+
+  .mobile-main.settings-mode {
+    padding: 10px 16px 24px;
+  }
+}
+
 /* ============================================================================
    History & Settings Sections
    ============================================================================ */
 .m-section-title {
+  flex-shrink: 0;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-muted);
@@ -783,6 +822,7 @@ body.keyboard-open .mobile-fab-bar {
 }
 
 .m-group {
+  flex-shrink: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
   border-radius: 14px;
@@ -793,7 +833,8 @@ body.keyboard-open .mobile-fab-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   padding: 13px 15px;
   min-height: 54px;
   border-bottom: 1px solid var(--border-hairline);
@@ -806,12 +847,13 @@ body.keyboard-open .mobile-fab-bar {
 .m-setting-row.stacked {
   flex-direction: column;
   align-items: stretch;
+  flex-wrap: nowrap;
   gap: 10px;
 }
 
 .m-setting-text {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 180px;
 }
 
 .m-setting-label {
@@ -833,6 +875,7 @@ body.keyboard-open .mobile-fab-bar {
   border: 1px solid var(--border-strong);
   background: var(--bg-window);
   font-size: 13.5px;
+  max-width: 100%;
 }
 
 .m-switch {
@@ -846,6 +889,11 @@ body.keyboard-open .mobile-fab-bar {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+
+.m-device-row .m-input {
+  flex: 1;
+  min-width: 0;
 }
 
 .m-sync-kv {

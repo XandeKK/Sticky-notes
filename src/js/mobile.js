@@ -404,6 +404,7 @@ function syncChrome() {
   backBtn?.classList.toggle('hidden', !inEditor);
   brandMark?.classList.toggle('hidden', inEditor);
   mainEl?.classList.toggle('editor-mode', inEditor);
+  mainEl?.classList.toggle('settings-mode', !inEditor && state.activeTab === 'settings');
 
   if (inEditor) {
     const note = state.notes.find((n) => n.id === state.openNoteId);
@@ -1692,9 +1693,16 @@ function renderSettingsTab() {
   });
 }
 
+let lastRenderedTab = null;
+
 function render({ forceSyncEditor = false } = {}) {
+  const prevTab = lastRenderedTab;
+  const preserveScroll = !state.openNoteId && prevTab === state.activeTab && mainEl;
+  const savedScrollTop = preserveScroll ? mainEl.scrollTop : 0;
+
   syncChrome();
   if (state.openNoteId) {
+    lastRenderedTab = '__editor__';
     const note = state.notes.find((n) => n.id === state.openNoteId);
     if (note) {
       renderEditorScreen(note);
@@ -1710,10 +1718,16 @@ function render({ forceSyncEditor = false } = {}) {
     syncChrome();
   }
 
+  lastRenderedTab = state.activeTab;
+
   if (state.activeTab === 'notes') renderNotesTab();
   else if (state.activeTab === 'checklists') renderChecklistsTab();
   else if (state.activeTab === 'history') renderHistoryTab();
   else renderSettingsTab();
+
+  if (mainEl) {
+    mainEl.scrollTop = preserveScroll ? savedScrollTop : 0;
+  }
 }
 
 // ============================================================================
@@ -1779,26 +1793,56 @@ function closeCreateSheet() {
 // Keyboard-Aware Android Viewport Handling
 // ============================================================================
 function setupViewportKeyboardHandling() {
-  let baselineHeight = window.innerHeight;
+  let baselineHeight = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  let lastWidth = window.innerWidth;
+
+  const isEditableFocused = () => {
+    const active = document.activeElement;
+    return Boolean(
+      active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.isContentEditable)
+    );
+  };
 
   const updateViewport = () => {
     const vv = window.visualViewport;
-    if (!vv) return;
-    document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
-    const heightDelta = baselineHeight - vv.height;
-    const keyboardOpen = heightDelta > 130;
+    const currentWidth = window.innerWidth;
+    const currentHeight = vv ? vv.height : window.innerHeight;
+
+    // Reset baseline immediately on orientation change or split-screen width change
+    if (Math.abs(currentWidth - lastWidth) > 20) {
+      lastWidth = currentWidth;
+      baselineHeight = Math.max(currentHeight, window.innerHeight);
+    } else if (!isEditableFocused() && currentHeight > baselineHeight) {
+      baselineHeight = currentHeight;
+    }
+
+    document.documentElement.style.setProperty('--vvh', `${Math.round(currentHeight)}px`);
+
+    const heightDelta = Math.max(baselineHeight, window.innerHeight) - currentHeight;
+    const keyboardOpen = isEditableFocused() && heightDelta > 120;
     document.body.classList.toggle('keyboard-open', keyboardOpen);
   };
 
-  window.addEventListener('orientationchange', () => {
+  const handleOrientationChange = () => {
     setTimeout(() => {
-      baselineHeight = window.innerHeight;
+      lastWidth = window.innerWidth;
+      baselineHeight = window.visualViewport
+        ? Math.max(window.visualViewport.height, window.innerHeight)
+        : window.innerHeight;
       updateViewport();
-    }, 250);
-  });
+    }, 180);
+  };
+
+  window.addEventListener('orientationchange', handleOrientationChange);
+  window.addEventListener('resize', updateViewport);
 
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', updateViewport);
+    updateViewport();
+  } else {
     updateViewport();
   }
 
@@ -1811,13 +1855,18 @@ function setupViewportKeyboardHandling() {
       target.id !== 'editor-textarea'
     ) {
       setTimeout(() => {
+        updateViewport();
         try {
-          target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+          target.scrollIntoView({ block: 'center', behavior: 'smooth' });
         } catch {
           // Ignore unsupported smooth scroll
         }
-      }, 180);
+      }, 200);
     }
+  });
+
+  document.addEventListener('focusout', () => {
+    setTimeout(updateViewport, 120);
   });
 }
 
@@ -2419,7 +2468,12 @@ window.addEventListener('keydown', (e) => {
   });
   await onAppEvent('sync-state-changed', async () => {
     await refreshMeta();
-    if (state.activeTab === 'settings' && !state.openNoteId) {
+    const active = document.activeElement;
+    const typingInSettings =
+      active &&
+      mainEl?.contains(active) &&
+      (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT');
+    if (state.activeTab === 'settings' && !state.openNoteId && !typingInSettings) {
       render();
     }
   });
