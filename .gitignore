@@ -6,3 +6,12 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Android release signing keystores & credentials (never commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+src-tauri/gen/android/keystore.properties
+
