@@ -687,6 +687,16 @@ body.manager-body {
   grid-template-columns: repeat(3, 1fr);
 }
 
+.segmented.four {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.field-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
 .seg-opt {
   padding: 6px 8px;
   border-radius: 6px;

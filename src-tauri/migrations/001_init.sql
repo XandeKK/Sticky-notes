@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     details TEXT NOT NULL DEFAULT '',
     position INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -51,3 +52,13 @@ CREATE TABLE IF NOT EXISTS preferences (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS undo_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stack TEXT NOT NULL CHECK (stack IN ('undo', 'redo')),
+    label TEXT NOT NULL,
+    action_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_undo_history_stack_id ON undo_history(stack, id);

@@ -29,6 +29,21 @@
       </div>
 
       <div class="header-actions">
+        <div class="history-btn-group" role="group" aria-label="Undo and Redo">
+          <button id="btn-undo" type="button" class="icon-btn" title="Nothing to undo (Ctrl+Z)" aria-label="Undo" disabled>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 14 4 9l5-5" />
+              <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" />
+            </svg>
+          </button>
+          <button id="btn-redo" type="button" class="icon-btn" title="Nothing to redo (Ctrl+Y / Ctrl+Shift+Z)" aria-label="Redo" disabled>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m15 14 5-5-5-5" />
+              <path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13" />
+            </svg>
+          </button>
+        </div>
+        <span class="header-divider" aria-hidden="true"></span>
         <button id="btn-new-note" type="button" class="btn btn-secondary">New Note</button>
         <button id="btn-new-checklist" type="button" class="btn btn-primary">New Checklist</button>
       </div>
@@ -74,12 +89,14 @@
           </div>
 
           <div class="field" id="recurrence-field">
-            <label>Recurrence</label>
-            <div class="segmented three" id="recurrence-switch">
+            <label>Checklist Type</label>
+            <div class="segmented four" id="recurrence-switch">
+              <button type="button" class="seg-opt" data-rec="none">Regular</button>
               <button type="button" class="seg-opt active" data-rec="daily">Daily</button>
               <button type="button" class="seg-opt" data-rec="weekly">Weekly</button>
               <button type="button" class="seg-opt" data-rec="monthly">Monthly</button>
             </div>
+            <div class="field-hint" id="recurrence-hint">Resets automatically every day at midnight and records history.</div>
           </div>
 
           <div class="field" id="tasks-field">

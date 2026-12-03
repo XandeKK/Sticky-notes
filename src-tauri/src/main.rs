@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod db;
+mod history;
 mod linux_wm;
 mod models;
 mod plasma_wayland;
@@ -9,9 +10,11 @@ mod tray;
 mod windows;
 
 use db::Database;
+use history::WindowSyncAction;
 use models::{
-    AppDataPayload, AppPreferences, BackupSnapshot, CreateNoteInput, CreateTaskInput, MonitorInfo,
-    SidebarGeometrySnapshot, StickyNote, SystemInfo, TaskItem, UpdateNoteInput, UpdateTaskInput,
+    AppDataPayload, AppPreferences, BackupSnapshot, CreateNoteInput, CreateTaskInput,
+    HistoryStatus, MonitorInfo, SidebarGeometrySnapshot, StickyNote, SystemInfo, TaskItem,
+    UndoRedoResult, UpdateNoteInput, UpdateTaskInput,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -21,6 +24,40 @@ use tauri_plugin_notification::NotificationExt;
 
 struct AppState {
     db: Arc<Mutex<Database>>,
+}
+
+fn emit_history_changed(app: &AppHandle, db: &Arc<Mutex<Database>>) {
+    if let Ok(guard) = db.lock() {
+        if let Ok(status) = guard.get_history_status() {
+            let _ = app.emit("history-changed", status);
+        }
+    }
+}
+
+fn apply_window_sync_actions(
+    app: &AppHandle,
+    db: &Arc<Mutex<Database>>,
+    actions: Vec<WindowSyncAction>,
+) {
+    for action in actions {
+        match action {
+            WindowSyncAction::OpenNote(note) => {
+                let _ = windows::open_note_window(app, db, &note);
+            }
+            WindowSyncAction::CloseNote(note_id) => {
+                windows::close_note_window_permanently(app, &note_id);
+            }
+            WindowSyncAction::HideNote(note_id) => {
+                let _ = windows::hide_note_window(app, db, &note_id);
+            }
+            WindowSyncAction::SetAlwaysOnTop(note_id, on_top) => {
+                let label = windows::note_window_label(&note_id);
+                if let Some(win) = app.get_webview_window(&label) {
+                    let _ = win.set_always_on_top(on_top);
+                }
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -50,6 +87,7 @@ fn create_note(
         let _ = windows::open_note_window(&app, &state.db, &created);
     }
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(created)
 }
 
@@ -62,13 +100,14 @@ fn update_note(
     let archived_now = input.archived == Some(true);
     let note_id = input.id.clone();
     let updated = {
-        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
         guard.update_note(input).map_err(|e| e.to_string())?
     };
     if archived_now {
         let _ = windows::hide_note_window(&app, &state.db, &note_id);
     }
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(updated)
 }
 
@@ -76,10 +115,11 @@ fn update_note(
 fn delete_note(app: AppHandle, state: State<'_, AppState>, note_id: String) -> Result<(), String> {
     windows::close_note_window_permanently(&app, &note_id);
     {
-        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
         guard.delete_note(&note_id).map_err(|e| e.to_string())?;
     }
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(())
 }
 
@@ -90,10 +130,11 @@ fn create_task(
     input: CreateTaskInput,
 ) -> Result<TaskItem, String> {
     let task = {
-        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
         guard.create_task(input).map_err(|e| e.to_string())?
     };
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(task)
 }
 
@@ -104,20 +145,22 @@ fn update_task(
     input: UpdateTaskInput,
 ) -> Result<(), String> {
     {
-        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
         guard.update_task(input).map_err(|e| e.to_string())?;
     }
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(())
 }
 
 #[tauri::command]
 fn delete_task(app: AppHandle, state: State<'_, AppState>, task_id: String) -> Result<(), String> {
     {
-        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
         guard.delete_task(&task_id).map_err(|e| e.to_string())?;
     }
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(())
 }
 
@@ -135,6 +178,7 @@ fn reorder_tasks(
             .map_err(|e| e.to_string())?;
     }
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(())
 }
 
@@ -147,13 +191,64 @@ fn toggle_task_completion(
     period_key: String,
 ) -> Result<bool, String> {
     let completed = {
-        let guard = state.db.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
         guard
             .toggle_task_completion(&note_id, &task_id, &period_key)
             .map_err(|e| e.to_string())?
     };
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(completed)
+}
+
+#[tauri::command]
+fn get_history_status(state: State<'_, AppState>) -> Result<HistoryStatus, String> {
+    let guard = state.db.lock().map_err(|e| e.to_string())?;
+    guard.get_history_status().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn undo_action(app: AppHandle, state: State<'_, AppState>) -> Result<UndoRedoResult, String> {
+    let (result, window_actions) = {
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.undo().map_err(|e| e.to_string())?
+    };
+    if result.performed {
+        apply_window_sync_actions(&app, &state.db, window_actions);
+        let _ = app.emit("notes-changed", ());
+        let _ = app.emit(
+            "history-applied",
+            serde_json::json!({
+                "action": "undo",
+                "affectedNoteId": result.affected_note_id,
+                "label": result.label
+            }),
+        );
+    }
+    let _ = app.emit("history-changed", &result.status);
+    Ok(result)
+}
+
+#[tauri::command]
+fn redo_action(app: AppHandle, state: State<'_, AppState>) -> Result<UndoRedoResult, String> {
+    let (result, window_actions) = {
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard.redo().map_err(|e| e.to_string())?
+    };
+    if result.performed {
+        apply_window_sync_actions(&app, &state.db, window_actions);
+        let _ = app.emit("notes-changed", ());
+        let _ = app.emit(
+            "history-applied",
+            serde_json::json!({
+                "action": "redo",
+                "affectedNoteId": result.affected_note_id,
+                "label": result.label
+            }),
+        );
+    }
+    let _ = app.emit("history-changed", &result.status);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -197,7 +292,9 @@ fn toggle_note_always_on_top(
     state: State<'_, AppState>,
     note_id: String,
 ) -> Result<bool, String> {
-    windows::toggle_note_always_on_top(&app, &state.db, &note_id)
+    let next = windows::toggle_note_always_on_top(&app, &state.db, &note_id)?;
+    emit_history_changed(&app, &state.db);
+    Ok(next)
 }
 
 #[tauri::command]
@@ -316,6 +413,7 @@ fn import_backup(
     windows::restore_startup_windows(&app, &state.db);
     let _ = windows::apply_sidebar_preferences(&app, &state.db);
     let _ = app.emit("notes-changed", ());
+    emit_history_changed(&app, &state.db);
     Ok(())
 }
 
@@ -383,6 +481,7 @@ fn main() {
                                 drop(guard);
                                 let _ = windows::open_note_window(app, &db_for_shortcut, &created);
                                 let _ = app.emit("notes-changed", ());
+                                emit_history_changed(app, &db_for_shortcut);
                             }
                         }
                     }
@@ -446,6 +545,9 @@ fn main() {
             delete_task,
             reorder_tasks,
             toggle_task_completion,
+            get_history_status,
+            undo_action,
+            redo_action,
             open_note_window,
             hide_note_window,
             show_all_note_windows,

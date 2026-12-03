@@ -18,13 +18,93 @@ const state = {
     ? initialTabParam
     : 'notes',
   searchQuery: '',
-  categoryFilter: 'all', // all | daily | weekly | monthly | text
+  categoryFilter: 'all', // all | regular | daily | weekly | monthly | text
   historyRecurrence: 'daily',
   modalKind: 'checklist',
-  modalRecurrence: 'daily',
+  modalRecurrence: 'daily', // none | daily | weekly | monthly
   modalColor: 'butter',
   sidebarVisibility: 'collapsed', // hidden | collapsed | expanded
+  historyStatus: {
+    canUndo: false,
+    canRedo: false,
+    undoLabel: null,
+    redoLabel: null,
+    undoCount: 0,
+    redoCount: 0,
+  },
 };
+
+let historyActionInFlight = false;
+
+function syncHistoryButtons() {
+  const undoBtn = document.getElementById('btn-undo');
+  const redoBtn = document.getElementById('btn-redo');
+  const st = state.historyStatus;
+  if (undoBtn) {
+    undoBtn.disabled = !st.canUndo;
+    undoBtn.title = st.canUndo
+      ? `Undo: ${st.undoLabel || 'last action'} (Ctrl+Z)`
+      : 'Nothing to undo (Ctrl+Z)';
+  }
+  if (redoBtn) {
+    redoBtn.disabled = !st.canRedo;
+    redoBtn.title = st.canRedo
+      ? `Redo: ${st.redoLabel || 'last action'} (Ctrl+Y / Ctrl+Shift+Z)`
+      : 'Nothing to redo (Ctrl+Y / Ctrl+Shift+Z)';
+  }
+}
+
+async function refreshHistoryStatus() {
+  try {
+    const status = await api.getHistoryStatus();
+    if (status) {
+      state.historyStatus = status;
+      syncHistoryButtons();
+    }
+  } catch (err) {
+    console.warn('[manager] failed to refresh history status:', err);
+  }
+}
+
+async function performUndo() {
+  if (historyActionInFlight) return;
+  historyActionInFlight = true;
+  try {
+    const res = await api.undo();
+    if (res?.status) {
+      state.historyStatus = res.status;
+      syncHistoryButtons();
+    }
+    if (res?.performed) {
+      await refreshData();
+      showToast(`Undid: ${res.label || 'action'}`);
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Undo failed.');
+  } finally {
+    historyActionInFlight = false;
+  }
+}
+
+async function performRedo() {
+  if (historyActionInFlight) return;
+  historyActionInFlight = true;
+  try {
+    const res = await api.redo();
+    if (res?.status) {
+      state.historyStatus = res.status;
+      syncHistoryButtons();
+    }
+    if (res?.performed) {
+      await refreshData();
+      showToast(`Redid: ${res.label || 'action'}`);
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Redo failed.');
+  } finally {
+    historyActionInFlight = false;
+  }
+}
 
 function syncSidebarToggleButtons() {
   const isHidden = state.sidebarVisibility === 'hidden';
@@ -75,7 +155,15 @@ function applyTheme() {
 }
 
 function getCompletedSet(note) {
-  if (note.kind !== 'checklist' || !note.recurrence) return new Set();
+  if (note.kind !== 'checklist') return new Set();
+  // Regular (non-recurring) checklists persist completion directly on each task
+  if (!note.recurrence) {
+    const set = new Set();
+    for (const t of state.tasks) {
+      if (t.noteId === note.id && t.completed) set.add(t.id);
+    }
+    return set;
+  }
   const key = getPeriodKey(note.recurrence, new Date(), state.preferences.weeklyResetDay);
   const set = new Set();
   for (const c of state.completions) {
@@ -127,6 +215,7 @@ function renderNotesTab() {
     .filter((n) => !n.archived)
     .filter((n) => {
       if (state.categoryFilter === 'text') return n.kind === 'text';
+      if (state.categoryFilter === 'regular') return n.kind === 'checklist' && !n.recurrence;
       if (['daily', 'weekly', 'monthly'].includes(state.categoryFilter)) {
         return n.kind === 'checklist' && n.recurrence === state.categoryFilter;
       }
@@ -172,6 +261,7 @@ function renderNotesTab() {
       <input id="search-input" class="search-input" type="search" value="${escapeHtml(state.searchQuery)}" placeholder="Search notes and tasks..." aria-label="Search notes and tasks" />
       <select id="category-select" class="filter-select" aria-label="Filter notes">
         <option value="all" ${state.categoryFilter === 'all' ? 'selected' : ''}>All notes</option>
+        <option value="regular" ${state.categoryFilter === 'regular' ? 'selected' : ''}>Regular checklists</option>
         <option value="daily" ${state.categoryFilter === 'daily' ? 'selected' : ''}>Daily checklists</option>
         <option value="weekly" ${state.categoryFilter === 'weekly' ? 'selected' : ''}>Weekly checklists</option>
         <option value="monthly" ${state.categoryFilter === 'monthly' ? 'selected' : ''}>Monthly checklists</option>
@@ -194,7 +284,9 @@ function renderNotesTab() {
               const pct = total > 0 ? Math.round((done / total) * 100) : 0;
 
               const recLabel = isChecklist
-                ? `${note.recurrence.charAt(0).toUpperCase() + note.recurrence.slice(1)} · ${done}/${total} done`
+                ? note.recurrence
+                  ? `${note.recurrence.charAt(0).toUpperCase() + note.recurrence.slice(1)} · ${done}/${total} done`
+                  : `Regular Checklist · ${done}/${total} done`
                 : 'Plain note';
               const statusLabel = note.isHidden ? 'Hidden' : note.alwaysOnTop ? 'On desktop · On top' : 'On desktop';
 
@@ -395,7 +487,13 @@ function renderArchiveTab() {
               <span class="color-chip" data-color="${escapeHtml(note.color)}"></span>
               <div class="note-row-info">
                 <h3 class="note-row-title">${escapeHtml(note.title)}</h3>
-                <div class="note-row-meta">${note.kind === 'checklist' ? `${escapeHtml(note.recurrence)} checklist` : 'Plain note'} · Archived</div>
+                <div class="note-row-meta">${
+                  note.kind === 'checklist'
+                    ? note.recurrence
+                      ? `${escapeHtml(note.recurrence.charAt(0).toUpperCase() + note.recurrence.slice(1))} checklist`
+                      : 'Regular checklist'
+                    : 'Plain note'
+                } · Archived</div>
               </div>
             </div>
             <div class="note-row-actions">
@@ -1027,9 +1125,39 @@ function closeCreateModal() {
 
 function syncModalUi() {
   const isChecklist = state.modalKind === 'checklist';
+  const recMeta = {
+    none: {
+      title: 'New Regular Checklist',
+      placeholder: 'e.g., Project Tasks or Packing List',
+      hint: 'Standalone checklist with no schedule. Checked items stay completed permanently and never auto-reset.',
+    },
+    daily: {
+      title: 'New Daily Checklist',
+      placeholder: 'e.g., Daily Essentials',
+      hint: 'Resets automatically every day at midnight and records completion history.',
+    },
+    weekly: {
+      title: 'New Weekly Checklist',
+      placeholder: 'e.g., Weekly Maintenance',
+      hint: 'Resets automatically each week on your configured reset day and records completion history.',
+    },
+    monthly: {
+      title: 'New Monthly Checklist',
+      placeholder: 'e.g., Monthly Reset',
+      hint: 'Resets automatically on the 1st of every month and records completion history.',
+    },
+  };
+  const activeRecMeta = recMeta[state.modalRecurrence] || recMeta.daily;
+
   document.getElementById('modal-title').textContent = isChecklist
-    ? 'New Recurring Checklist'
+    ? activeRecMeta.title
     : 'New Sticky Note';
+  document.getElementById('input-title').placeholder = isChecklist
+    ? activeRecMeta.placeholder
+    : 'e.g., Scratchpad';
+  const hintEl = document.getElementById('recurrence-hint');
+  if (hintEl) hintEl.textContent = activeRecMeta.hint;
+
   document.getElementById('recurrence-field').style.display = isChecklist ? 'flex' : 'none';
   document.getElementById('tasks-field').style.display = isChecklist ? 'flex' : 'none';
   document.getElementById('content-field').style.display = isChecklist ? 'none' : 'flex';
@@ -1046,6 +1174,8 @@ function syncModalUi() {
 }
 
 // Wire static controls
+document.getElementById('btn-undo')?.addEventListener('click', performUndo);
+document.getElementById('btn-redo')?.addEventListener('click', performRedo);
 document.getElementById('btn-new-note').addEventListener('click', () => openCreateModal('text'));
 document.getElementById('btn-new-checklist').addEventListener('click', () => openCreateModal('checklist'));
 document.getElementById('modal-close').addEventListener('click', closeCreateModal);
@@ -1090,7 +1220,12 @@ createForm.addEventListener('submit', async (e) => {
       title,
       kind: state.modalKind,
       content: state.modalKind === 'text' ? document.getElementById('input-content').value : '',
-      recurrence: state.modalKind === 'checklist' ? state.modalRecurrence : null,
+      recurrence:
+        state.modalKind === 'checklist'
+          ? state.modalRecurrence === 'none'
+            ? null
+            : state.modalRecurrence
+          : null,
       color: state.modalColor,
       pinned: document.getElementById('input-pinned').checked,
       alwaysOnTop: document.getElementById('input-ontop').checked,
@@ -1101,7 +1236,34 @@ createForm.addEventListener('submit', async (e) => {
 
   closeCreateModal();
   await refreshData();
+  await refreshHistoryStatus();
   showToast(`Opened "${title}" on desktop.`);
+});
+
+// Global Undo/Redo keyboard shortcuts for Manager window (never hijacks active text inputs/modals)
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  if (!createModal.classList.contains('hidden')) return;
+
+  const active = document.activeElement;
+  if (
+    active &&
+    (active.tagName === 'INPUT' ||
+      active.tagName === 'TEXTAREA' ||
+      active.tagName === 'SELECT' ||
+      active.isContentEditable)
+  ) {
+    return;
+  }
+
+  const key = e.key.toLowerCase();
+  if (key === 'z' && !e.shiftKey) {
+    e.preventDefault();
+    performUndo();
+  } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+    e.preventDefault();
+    performRedo();
+  }
 });
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -1144,6 +1306,7 @@ importInput.addEventListener('change', async (e) => {
     }
     await api.importBackup(parsed);
     await refreshData();
+    await refreshHistoryStatus();
     showToast('Backup restored successfully.');
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Failed to import backup.');
@@ -1161,8 +1324,17 @@ importInput.addEventListener('change', async (e) => {
   }
   syncSidebarToggleButtons();
   await refreshData();
+  await refreshHistoryStatus();
   await onAppEvent('notes-changed', refreshData);
   await onAppEvent('preferences-changed', refreshData);
+  await onAppEvent('history-changed', (status) => {
+    if (status && typeof status === 'object') {
+      state.historyStatus = status;
+      syncHistoryButtons();
+    } else {
+      refreshHistoryStatus();
+    }
+  });
   await onAppEvent('sidebar-state-changed', (payload) => {
     const nextVis = typeof payload === 'object' && payload ? payload.visibility : null;
     if (['hidden', 'collapsed', 'expanded'].includes(nextVis)) {

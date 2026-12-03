@@ -17,6 +17,14 @@ const state = {
   editingTaskId: null,
   showDetailsInput: false,
   draggedTaskId: null,
+  historyStatus: {
+    canUndo: false,
+    canRedo: false,
+    undoLabel: null,
+    redoLabel: null,
+    undoCount: 0,
+    redoCount: 0,
+  },
 };
 
 const shellEl = document.getElementById('note-shell');
@@ -24,14 +32,20 @@ const titlebarEl = document.getElementById('note-titlebar');
 const titleInputEl = document.getElementById('note-title-input');
 const bodyContainerEl = document.getElementById('note-body-container');
 const styleDrawerEl = document.getElementById('style-drawer');
+const undoBtn = document.getElementById('btn-note-undo');
+const redoBtn = document.getElementById('btn-note-redo');
 const pinTopBtn = document.getElementById('btn-pin-top');
 const shadeBtn = document.getElementById('btn-shade');
 const shadeIcon = document.getElementById('shade-icon');
 const opacitySlider = document.getElementById('opacity-slider');
 const opacityWrapper = document.getElementById('opacity-wrapper');
 
+const TEXT_COMMIT_DEBOUNCE_MS = 500;
 let contentSaveTimer = null;
 let titleSaveTimer = null;
+let pendingContentValue = null;
+let pendingTitleValue = null;
+let historyActionInFlight = false;
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -42,9 +56,111 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function syncHistoryButtons() {
+  const st = state.historyStatus;
+  if (undoBtn) {
+    undoBtn.disabled = !st.canUndo;
+    undoBtn.title = st.canUndo
+      ? `Undo: ${st.undoLabel || 'last action'} (Ctrl+Z)`
+      : 'Nothing to undo (Ctrl+Z)';
+  }
+  if (redoBtn) {
+    redoBtn.disabled = !st.canRedo;
+    redoBtn.title = st.canRedo
+      ? `Redo: ${st.redoLabel || 'last action'} (Ctrl+Y / Ctrl+Shift+Z)`
+      : 'Nothing to redo (Ctrl+Y / Ctrl+Shift+Z)';
+  }
+}
+
+async function refreshHistoryStatus() {
+  try {
+    const status = await api.getHistoryStatus();
+    if (status) {
+      state.historyStatus = status;
+      syncHistoryButtons();
+    }
+  } catch (err) {
+    console.warn('[note-window] failed to refresh history status:', err);
+  }
+}
+
+async function flushPendingEdits() {
+  if (!state.note) return;
+
+  if (contentSaveTimer) {
+    clearTimeout(contentSaveTimer);
+    contentSaveTimer = null;
+  }
+  if (pendingContentValue !== null) {
+    const val = pendingContentValue;
+    pendingContentValue = null;
+    await api.updateNote({ id: state.note.id, content: val });
+  }
+
+  if (titleSaveTimer) {
+    clearTimeout(titleSaveTimer);
+    titleSaveTimer = null;
+  }
+  if (pendingTitleValue !== null) {
+    const val = pendingTitleValue;
+    pendingTitleValue = null;
+    if (val.trim()) {
+      await api.updateNote({ id: state.note.id, title: val.trim() });
+    }
+  }
+}
+
+async function performUndo() {
+  if (historyActionInFlight) return;
+  historyActionInFlight = true;
+  try {
+    await flushPendingEdits();
+    const res = await api.undo();
+    if (res?.status) {
+      state.historyStatus = res.status;
+      syncHistoryButtons();
+    }
+    if (res?.performed) {
+      await loadNoteData(true);
+    }
+  } catch (err) {
+    console.error('[note-window] undo failed:', err);
+  } finally {
+    historyActionInFlight = false;
+  }
+}
+
+async function performRedo() {
+  if (historyActionInFlight) return;
+  historyActionInFlight = true;
+  try {
+    await flushPendingEdits();
+    const res = await api.redo();
+    if (res?.status) {
+      state.historyStatus = res.status;
+      syncHistoryButtons();
+    }
+    if (res?.performed) {
+      await loadNoteData(true);
+    }
+  } catch (err) {
+    console.error('[note-window] redo failed:', err);
+  } finally {
+    historyActionInFlight = false;
+  }
+}
+
 function getCompletedTaskIds() {
-  if (!state.note || state.note.kind !== 'checklist' || !state.note.recurrence) {
+  if (!state.note || state.note.kind !== 'checklist') {
     return new Set();
+  }
+  // Regular (non-recurring) checklists store permanent completion on each task
+  if (!state.note.recurrence) {
+    const set = new Set();
+    for (const t of state.tasks) {
+      if (t.completed) set.add(t.id);
+    }
+    return set;
   }
   const key = getPeriodKey(state.note.recurrence, new Date(), state.preferences.weeklyResetDay);
   const set = new Set();
@@ -54,7 +170,7 @@ function getCompletedTaskIds() {
   return set;
 }
 
-function applyWindowChrome() {
+function applyWindowChrome(forceSyncInputs = false) {
   document.documentElement.setAttribute(
     'data-theme',
     state.preferences.theme === 'dark' ? 'dark' : 'light'
@@ -64,7 +180,7 @@ function applyWindowChrome() {
   shellEl.setAttribute('data-color', state.note.color || 'butter');
   document.title = state.note.title || 'Sticky Note';
 
-  if (document.activeElement !== titleInputEl) {
+  if (forceSyncInputs || (document.activeElement !== titleInputEl && pendingTitleValue === null)) {
     titleInputEl.value = state.note.title || '';
   }
 
@@ -92,13 +208,20 @@ function renderChecklistBody() {
   const pending = total - done;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
 
-  const recLabel =
-    note.recurrence === 'weekly'
-      ? 'Weekly'
-      : note.recurrence === 'monthly'
-        ? 'Monthly'
-        : 'Daily';
-  const countdown = getResetCountdown(note.recurrence || 'daily', state.preferences.weeklyResetDay);
+  const isRecurring = Boolean(note.recurrence);
+  let metaSummaryHtml;
+  if (isRecurring) {
+    const recLabel =
+      note.recurrence === 'weekly'
+        ? 'Weekly'
+        : note.recurrence === 'monthly'
+          ? 'Monthly'
+          : 'Daily';
+    const countdown = getResetCountdown(note.recurrence, state.preferences.weeklyResetDay);
+    metaSummaryHtml = `${recLabel} · <strong class="tabular">${done}/${total}</strong> · ${escapeHtml(countdown)}`;
+  } else {
+    metaSummaryHtml = `Regular Checklist · <strong class="tabular">${done}/${total}</strong>`;
+  }
 
   const visibleTasks = sortedTasks.filter((t) => {
     const isDone = completedIds.has(t.id);
@@ -113,7 +236,9 @@ function renderChecklistBody() {
           total === 0
             ? 'No tasks yet. Add your first task below.'
             : state.filter === 'pending'
-              ? 'All tasks completed for this period.'
+              ? isRecurring
+                ? 'All tasks completed for this period.'
+                : 'All tasks completed.'
               : 'No completed tasks yet.'
         }</div>`
       : visibleTasks
@@ -160,7 +285,7 @@ function renderChecklistBody() {
   bodyContainerEl.innerHTML = `
     <div class="note-progress-bar">
       <div class="note-progress-meta">
-        <span>${recLabel} · <strong class="tabular">${done}/${total}</strong> · ${escapeHtml(countdown)}</span>
+        <span>${metaSummaryHtml}</span>
         <span class="tabular">${pct}%</span>
       </div>
       <div class="bar-track"><div class="bar-fill" style="width: ${pct}%;"></div></div>
@@ -200,15 +325,13 @@ function renderChecklistBody() {
     });
   });
 
-  // Toggle task completion for current local period
+  // Toggle task completion (regular permanent state OR recurring local period)
   bodyContainerEl.querySelectorAll('[data-toggle-task]').forEach((el) => {
     el.addEventListener('click', async () => {
       const taskId = el.getAttribute('data-toggle-task');
-      const periodKey = getPeriodKey(
-        state.note.recurrence || 'daily',
-        new Date(),
-        state.preferences.weeklyResetDay
-      );
+      const periodKey = state.note.recurrence
+        ? getPeriodKey(state.note.recurrence, new Date(), state.preferences.weeklyResetDay)
+        : '';
       await api.toggleTaskCompletion(state.note.id, taskId, periodKey);
       await loadNoteData();
     });
@@ -223,13 +346,12 @@ function renderChecklistBody() {
     });
   });
 
-  bodyContainerEl.querySelector('[data-cancel-edit]')?.addEventListener('click', () => {
+  const cancelTaskEdit = () => {
     state.editingTaskId = null;
     renderBody();
-  });
+  };
 
-  bodyContainerEl.querySelector('[data-save-edit]')?.addEventListener('click', async (e) => {
-    const taskId = e.currentTarget.getAttribute('data-save-edit');
+  const commitTaskEdit = async (taskId) => {
     const titleVal = bodyContainerEl.querySelector('[data-edit-title]')?.value || '';
     const detailsVal = bodyContainerEl.querySelector('[data-edit-details]')?.value || '';
     state.editingTaskId = null;
@@ -239,6 +361,25 @@ function renderChecklistBody() {
     } else {
       renderBody();
     }
+  };
+
+  bodyContainerEl.querySelector('[data-cancel-edit]')?.addEventListener('click', cancelTaskEdit);
+
+  bodyContainerEl.querySelector('[data-save-edit]')?.addEventListener('click', async (e) => {
+    const taskId = e.currentTarget.getAttribute('data-save-edit');
+    await commitTaskEdit(taskId);
+  });
+
+  bodyContainerEl.querySelectorAll('[data-edit-title], [data-edit-details]').forEach((input) => {
+    input.addEventListener('keydown', async (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (state.editingTaskId) await commitTaskEdit(state.editingTaskId);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelTaskEdit();
+      }
+    });
   });
 
   // Delete task
@@ -314,9 +455,16 @@ function renderChecklistBody() {
   });
 }
 
-function renderPlainNoteBody() {
+function renderPlainNoteBody(forceSyncEditor = false) {
   const existing = bodyContainerEl.querySelector('#plain-editor');
-  if (existing && document.activeElement === existing) return;
+  if (existing) {
+    if (forceSyncEditor || (document.activeElement !== existing && pendingContentValue === null)) {
+      if (existing.value !== (state.note.content || '')) {
+        existing.value = state.note.content || '';
+      }
+    }
+    return;
+  }
 
   bodyContainerEl.innerHTML = `
     <textarea id="plain-editor" class="plain-note-editor" placeholder="Write your note..."></textarea>
@@ -327,13 +475,22 @@ function renderPlainNoteBody() {
     clearTimeout(contentSaveTimer);
     const val = textarea.value;
     state.note.content = val;
-    contentSaveTimer = setTimeout(() => {
-      api.updateNote({ id: state.note.id, content: val });
-    }, 250);
+    pendingContentValue = val;
+    contentSaveTimer = setTimeout(async () => {
+      contentSaveTimer = null;
+      const commitVal = pendingContentValue;
+      pendingContentValue = null;
+      if (commitVal !== null && state.note) {
+        await api.updateNote({ id: state.note.id, content: commitVal });
+      }
+    }, TEXT_COMMIT_DEBOUNCE_MS);
+  });
+  textarea.addEventListener('blur', () => {
+    flushPendingEdits();
   });
 }
 
-function renderBody() {
+function renderBody(forceSyncEditor = false) {
   if (!state.note) {
     bodyContainerEl.innerHTML = `<div class="empty-tasks">Note not found.</div>`;
     return;
@@ -345,18 +502,18 @@ function renderBody() {
   if (state.note.kind === 'checklist') {
     renderChecklistBody();
   } else {
-    renderPlainNoteBody();
+    renderPlainNoteBody(forceSyncEditor);
   }
 }
 
-async function loadNoteData() {
+async function loadNoteData(forceSyncInputs = false) {
   const data = await api.getAllData();
   state.preferences = { ...state.preferences, ...(data.preferences || {}) };
   state.note = (data.notes || []).find((n) => n.id === noteId) || (data.notes || [])[0] || null;
   state.tasks = state.note ? (data.tasks || []).filter((t) => t.noteId === state.note.id) : [];
   state.completions = data.completions || [];
-  applyWindowChrome();
-  renderBody();
+  applyWindowChrome(forceSyncInputs);
+  renderBody(forceSyncInputs);
 }
 
 // Native Window Dragging on title bar
@@ -366,19 +523,66 @@ titlebarEl.addEventListener('mousedown', (e) => {
   startNativeWindowDrag();
 });
 
-// Auto-save note title
+// Auto-save note title (grouped debounce transaction)
 titleInputEl.addEventListener('input', () => {
   if (!state.note) return;
   clearTimeout(titleSaveTimer);
   const val = titleInputEl.value;
-  titleSaveTimer = setTimeout(() => {
-    if (val.trim()) api.updateNote({ id: state.note.id, title: val.trim() });
-  }, 300);
+  pendingTitleValue = val;
+  titleSaveTimer = setTimeout(async () => {
+    titleSaveTimer = null;
+    const commitVal = pendingTitleValue;
+    pendingTitleValue = null;
+    if (commitVal !== null && commitVal.trim() && state.note) {
+      await api.updateNote({ id: state.note.id, title: commitVal.trim() });
+    }
+  }, TEXT_COMMIT_DEBOUNCE_MS);
+});
+
+titleInputEl.addEventListener('blur', () => {
+  flushPendingEdits();
+});
+
+// Undo / Redo buttons
+undoBtn?.addEventListener('click', performUndo);
+redoBtn?.addEventListener('click', performRedo);
+
+// Keyboard shortcuts: Ctrl+Z (Undo), Ctrl+Y / Ctrl+Shift+Z (Redo)
+// Preserves native editing inside transient checklist inputs (#new-task-*, inline edit fields),
+// while seamlessly syncing debounced note text/title editors with application Undo/Redo.
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  const key = e.key.toLowerCase();
+  const isUndo = key === 'z' && !e.shiftKey;
+  const isRedo = (key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey);
+  if (!isUndo && !isRedo) return;
+
+  const active = document.activeElement;
+  const isNoteEditor = active && (active.id === 'plain-editor' || active.id === 'note-title-input');
+  const isTransientInput =
+    active &&
+    !isNoteEditor &&
+    (active.tagName === 'INPUT' ||
+      active.tagName === 'TEXTAREA' ||
+      active.tagName === 'SELECT' ||
+      active.isContentEditable);
+
+  if (isTransientInput) {
+    return;
+  }
+
+  e.preventDefault();
+  if (isUndo) {
+    performUndo();
+  } else {
+    performRedo();
+  }
 });
 
 // Window Controls
 pinTopBtn.addEventListener('click', async () => {
   if (!state.note) return;
+  await flushPendingEdits();
   await api.toggleNoteAlwaysOnTop(state.note.id);
   await loadNoteData();
 });
@@ -389,18 +593,21 @@ document.getElementById('btn-style').addEventListener('click', () => {
 
 shadeBtn.addEventListener('click', async () => {
   if (!state.note) return;
+  await flushPendingEdits();
   await api.setNoteShaded(state.note.id, !state.note.isShaded);
   await loadNoteData();
 });
 
 document.getElementById('btn-hide').addEventListener('click', async () => {
   if (!state.note) return;
+  await flushPendingEdits();
   await api.hideNoteWindow(state.note.id);
 });
 
 document.querySelectorAll('#note-swatches .swatch').forEach((s) => {
   s.addEventListener('click', async () => {
     if (!state.note) return;
+    await flushPendingEdits();
     const color = s.getAttribute('data-color');
     await api.updateNote({ id: state.note.id, color });
     await loadNoteData();
@@ -414,22 +621,47 @@ opacitySlider.addEventListener('input', () => {
 
 opacitySlider.addEventListener('change', async () => {
   if (!state.note) return;
+  await flushPendingEdits();
   await api.updateNote({ id: state.note.id, opacity: Number(opacitySlider.value) });
+});
+
+window.addEventListener('beforeunload', () => {
+  flushPendingEdits();
 });
 
 // Initialize Floating Sticky Note Window
 (async function init() {
   await loadNoteData();
-  await onAppEvent('notes-changed', loadNoteData);
-  await onAppEvent('preferences-changed', loadNoteData);
+  await refreshHistoryStatus();
+  await onAppEvent('notes-changed', () => loadNoteData(false));
+  await onAppEvent('preferences-changed', () => loadNoteData(false));
+  await onAppEvent('history-changed', (status) => {
+    if (status && typeof status === 'object') {
+      state.historyStatus = status;
+      syncHistoryButtons();
+    } else {
+      refreshHistoryStatus();
+    }
+  });
+  await onAppEvent('history-applied', () => {
+    pendingContentValue = null;
+    pendingTitleValue = null;
+    clearTimeout(contentSaveTimer);
+    clearTimeout(titleSaveTimer);
+    contentSaveTimer = null;
+    titleSaveTimer = null;
+    loadNoteData(true);
+  });
 
-  // Automatic local midnight rollover check
+  // Automatic local midnight rollover check (only affects recurring checklists)
   let lastDay = new Date().toDateString();
   setInterval(() => {
     const today = new Date().toDateString();
     if (today !== lastDay) {
       lastDay = today;
-      renderBody();
+      if (state.note?.kind === 'checklist' && state.note?.recurrence) {
+        renderBody();
+      }
     }
   }, 30_000);
 })();

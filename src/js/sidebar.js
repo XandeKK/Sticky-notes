@@ -442,7 +442,14 @@ const HoverManager = {
 };
 
 function getCompletedSet(note) {
-  if (note.kind !== 'checklist' || !note.recurrence) return new Set();
+  if (note.kind !== 'checklist') return new Set();
+  if (!note.recurrence) {
+    const set = new Set();
+    for (const t of state.tasks) {
+      if (t.noteId === note.id && t.completed) set.add(t.id);
+    }
+    return set;
+  }
   const key = getPeriodKey(note.recurrence, new Date(), state.preferences.weeklyResetDay);
   const set = new Set();
   for (const c of state.completions) {
@@ -555,7 +562,9 @@ function renderSidebarContent() {
           const nTasks = state.tasks.filter((t) => t.noteId === note.id);
           const doneSet = getCompletedSet(note);
           const done = nTasks.filter((t) => doneSet.has(t.id)).length;
-          const label = note.recurrence.charAt(0).toUpperCase() + note.recurrence.slice(1);
+          const label = note.recurrence
+            ? note.recurrence.charAt(0).toUpperCase() + note.recurrence.slice(1)
+            : 'Regular';
           meta = `${label} · ${done}/${nTasks.length}`;
         }
         const status = note.isHidden ? 'Hidden' : 'Open';

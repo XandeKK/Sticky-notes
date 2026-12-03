@@ -213,6 +213,26 @@ select:focus-visible {
   color: var(--accent-fg);
 }
 
+.icon-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+  pointer-events: none;
+}
+
+.history-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.header-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border-hairline);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
 .swatch-row {
   display: flex;
   align-items: center;

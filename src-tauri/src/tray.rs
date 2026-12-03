@@ -10,6 +10,13 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub fn setup_system_tray(app: &AppHandle, db: Arc<Mutex<Database>>) -> tauri::Result<()> {
     let new_note = MenuItem::with_id(app, "tray_new_note", "New Sticky Note", true, None::<&str>)?;
+    let new_regular = MenuItem::with_id(
+        app,
+        "tray_new_regular",
+        "New Regular Checklist",
+        true,
+        None::<&str>,
+    )?;
     let new_daily = MenuItem::with_id(
         app,
         "tray_new_daily",
@@ -53,6 +60,7 @@ pub fn setup_system_tray(app: &AppHandle, db: Arc<Mutex<Database>>) -> tauri::Re
         app,
         &[
             &new_note,
+            &new_regular,
             &new_daily,
             &sep1,
             &toggle_sidebar,
@@ -81,9 +89,35 @@ pub fn setup_system_tray(app: &AppHandle, db: Arc<Mutex<Database>>) -> tauri::Re
                         always_on_top: None,
                         initial_tasks: None,
                     }) {
+                        let history = guard.get_history_status().ok();
                         drop(guard);
                         let _ = open_note_window(app, &db_menu, &created);
                         let _ = app.emit("notes-changed", ());
+                        if let Some(status) = history {
+                            let _ = app.emit("history-changed", status);
+                        }
+                    }
+                }
+            }
+            "tray_new_regular" => {
+                if let Ok(mut guard) = db_menu.lock() {
+                    if let Ok(created) = guard.create_note(CreateNoteInput {
+                        title: "Regular Checklist".to_string(),
+                        kind: "checklist".to_string(),
+                        content: Some(String::new()),
+                        recurrence: None,
+                        color: Some("butter".to_string()),
+                        pinned: Some(false),
+                        always_on_top: None,
+                        initial_tasks: None,
+                    }) {
+                        let history = guard.get_history_status().ok();
+                        drop(guard);
+                        let _ = open_note_window(app, &db_menu, &created);
+                        let _ = app.emit("notes-changed", ());
+                        if let Some(status) = history {
+                            let _ = app.emit("history-changed", status);
+                        }
                     }
                 }
             }
@@ -99,9 +133,13 @@ pub fn setup_system_tray(app: &AppHandle, db: Arc<Mutex<Database>>) -> tauri::Re
                         always_on_top: None,
                         initial_tasks: None,
                     }) {
+                        let history = guard.get_history_status().ok();
                         drop(guard);
                         let _ = open_note_window(app, &db_menu, &created);
                         let _ = app.emit("notes-changed", ());
+                        if let Some(status) = history {
+                            let _ = app.emit("history-changed", status);
+                        }
                     }
                 }
             }

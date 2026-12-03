@@ -77,6 +77,8 @@ pub struct TaskItem {
     pub title: String,
     pub details: String,
     pub position: i32,
+    #[serde(default)]
+    pub completed: bool,
     pub created_at: String,
 }
 
@@ -275,4 +277,24 @@ pub struct SidebarGeometrySnapshot {
     pub target_y: i32,
     pub seq: u64,
     pub position_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryStatus {
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
+    pub undo_count: usize,
+    pub redo_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoRedoResult {
+    pub performed: bool,
+    pub label: Option<String>,
+    pub affected_note_id: Option<String>,
+    pub status: HistoryStatus,
 }

@@ -36,6 +36,8 @@ export async function onAppEvent(eventName, handler) {
 
 // Lightweight local fallback strictly when Vite dev HTML is inspected outside Tauri.
 const FALLBACK_KEY = 'smart_sticky_notes_tauri_dev_cache_v3';
+const FALLBACK_HISTORY_KEY = 'smart_sticky_notes_tauri_dev_history_v1';
+const FALLBACK_MAX_HISTORY = 100;
 
 export const DEFAULT_PREFERENCES = {
   theme: 'light',
@@ -70,6 +72,13 @@ function notifyFallback(name = 'notes-changed', payload = null) {
   } catch {
     // Ignore if unsupported
   }
+}
+
+function normalizeRecurrence(rec) {
+  if (!rec || typeof rec !== 'string') return null;
+  const v = rec.trim().toLowerCase();
+  if (v === 'daily' || v === 'weekly' || v === 'monthly') return v;
+  return null;
 }
 
 function defaultFallbackState() {
@@ -158,12 +167,12 @@ function defaultFallbackState() {
       },
     ],
     tasks: [
-      { id: 'task-d1', noteId: 'note-daily-1', title: "Review today's top 3 priorities", details: 'Before opening email or chat', position: 0, createdAt: now },
-      { id: 'task-d2', noteId: 'note-daily-1', title: '90-minute deep focus block', details: '', position: 1, createdAt: now },
-      { id: 'task-d3', noteId: 'note-daily-1', title: 'Clear inbox & code reviews', details: '', position: 2, createdAt: now },
-      { id: 'task-w1', noteId: 'note-weekly-1', title: 'Run Linux system updates', details: '', position: 0, createdAt: now },
-      { id: 'task-w2', noteId: 'note-weekly-1', title: 'Verify dotfiles & notes backup', details: '', position: 1, createdAt: now },
-      { id: 'task-m1', noteId: 'note-monthly-1', title: 'Review monthly budget & subscriptions', details: '', position: 0, createdAt: now },
+      { id: 'task-d1', noteId: 'note-daily-1', title: "Review today's top 3 priorities", details: 'Before opening email or chat', position: 0, completed: false, createdAt: now },
+      { id: 'task-d2', noteId: 'note-daily-1', title: '90-minute deep focus block', details: '', position: 1, completed: false, createdAt: now },
+      { id: 'task-d3', noteId: 'note-daily-1', title: 'Clear inbox & code reviews', details: '', position: 2, completed: false, createdAt: now },
+      { id: 'task-w1', noteId: 'note-weekly-1', title: 'Run Linux system updates', details: '', position: 0, completed: false, createdAt: now },
+      { id: 'task-w2', noteId: 'note-weekly-1', title: 'Verify dotfiles & notes backup', details: '', position: 1, completed: false, createdAt: now },
+      { id: 'task-m1', noteId: 'note-monthly-1', title: 'Review monthly budget & subscriptions', details: '', position: 0, completed: false, createdAt: now },
     ],
     completions: [],
     preferences: { ...DEFAULT_PREFERENCES },
@@ -177,6 +186,7 @@ function readFallback() {
       const parsed = JSON.parse(raw);
       return {
         ...parsed,
+        tasks: (parsed.tasks || []).map((t) => ({ completed: false, ...t })),
         preferences: { ...DEFAULT_PREFERENCES, ...(parsed.preferences || {}) },
       };
     }
@@ -197,6 +207,66 @@ function writeFallback(data) {
   notifyFallback('notes-changed');
 }
 
+function readFallbackHistory() {
+  try {
+    const raw = window.localStorage.getItem(FALLBACK_HISTORY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed.undo) && Array.isArray(parsed.redo)) return parsed;
+    }
+  } catch {
+    // Ignore storage read issues
+  }
+  return { undo: [], redo: [] };
+}
+
+function writeFallbackHistory(history) {
+  try {
+    window.localStorage.setItem(FALLBACK_HISTORY_KEY, JSON.stringify(history));
+  } catch {
+    // Ignore storage write issues
+  }
+  notifyFallback('history-changed', buildFallbackHistoryStatus(history));
+}
+
+function buildFallbackHistoryStatus(history) {
+  const undoTop = history.undo[history.undo.length - 1];
+  const redoTop = history.redo[history.redo.length - 1];
+  return {
+    canUndo: history.undo.length > 0,
+    canRedo: history.redo.length > 0,
+    undoLabel: undoTop ? undoTop.label : null,
+    redoLabel: redoTop ? redoTop.label : null,
+    undoCount: history.undo.length,
+    redoCount: history.redo.length,
+  };
+}
+
+function cloneDataSlice(state) {
+  return JSON.parse(
+    JSON.stringify({
+      notes: state.notes,
+      tasks: state.tasks,
+      completions: state.completions,
+    })
+  );
+}
+
+function recordFallbackHistory(label, affectedNoteId, beforeSlice, afterState) {
+  const history = readFallbackHistory();
+  history.undo.push({
+    label,
+    affectedNoteId,
+    before: beforeSlice,
+    after: cloneDataSlice(afterState),
+  });
+  if (history.undo.length > FALLBACK_MAX_HISTORY) {
+    history.undo.splice(0, history.undo.length - FALLBACK_MAX_HISTORY);
+  }
+  history.redo = [];
+  writeFallbackHistory(history);
+}
+
 export const api = {
   async getAllData() {
     if (isNativeTauri()) return invoke('get_all_data');
@@ -206,14 +276,17 @@ export const api = {
   async createNote(input, openWindow = true) {
     if (isNativeTauri()) return invoke('create_note', { input, openWindow });
     const state = readFallback();
+    const before = cloneDataSlice(state);
     const now = new Date().toISOString();
     const id = `note-${Date.now().toString(36)}`;
+    const kind = input.kind === 'checklist' ? 'checklist' : 'text';
+    const recurrence = kind === 'checklist' ? normalizeRecurrence(input.recurrence) : null;
     const note = {
       id,
       title: input.title.trim(),
-      kind: input.kind === 'checklist' ? 'checklist' : 'text',
+      kind,
       content: input.content || '',
-      recurrence: input.kind === 'checklist' ? input.recurrence || 'daily' : null,
+      recurrence,
       color: input.color || 'butter',
       pinned: Boolean(input.pinned),
       archived: false,
@@ -238,11 +311,19 @@ export const api = {
           title: t.trim(),
           details: '',
           position: idx,
+          completed: false,
           createdAt: now,
         });
       });
     }
     writeFallback(state);
+    const label =
+      kind === 'checklist'
+        ? recurrence
+          ? `Create ${recurrence} checklist`
+          : 'Create regular checklist'
+        : 'Create note';
+    recordFallbackHistory(label, id, before, state);
     return note;
   },
 
@@ -250,26 +331,75 @@ export const api = {
     if (isNativeTauri()) return invoke('update_note', { input });
     const state = readFallback();
     const target = state.notes.find((n) => n.id === input.id);
-    if (target) {
-      Object.assign(target, input, { updatedAt: new Date().toISOString() });
-      if (input.archived) target.isHidden = true;
-      writeFallback(state);
+    if (!target) return null;
+    const before = cloneDataSlice(state);
+    const next = { ...target };
+    if (input.title !== undefined) next.title = input.title;
+    if (input.content !== undefined) next.content = input.content;
+    if (input.recurrence !== undefined && next.kind === 'checklist') {
+      next.recurrence = normalizeRecurrence(input.recurrence);
     }
-    return target || null;
+    if (input.color !== undefined) next.color = input.color;
+    if (input.pinned !== undefined) next.pinned = input.pinned;
+    if (input.archived !== undefined) {
+      next.archived = input.archived;
+      if (input.archived) next.isHidden = true;
+      else if (target.archived) next.isHidden = false;
+    }
+    if (input.opacity !== undefined) next.opacity = input.opacity;
+
+    const unchanged =
+      target.title === next.title &&
+      target.content === next.content &&
+      target.recurrence === next.recurrence &&
+      target.color === next.color &&
+      target.pinned === next.pinned &&
+      target.archived === next.archived &&
+      Math.abs((target.opacity || 0.97) - (next.opacity || 0.97)) <= 0.0001;
+
+    if (unchanged) return target;
+
+    const label =
+      target.archived !== next.archived
+        ? next.archived
+          ? 'Archive note'
+          : 'Restore note'
+        : target.content !== next.content
+          ? 'Edit note text'
+          : target.title !== next.title
+            ? 'Rename note'
+            : target.color !== next.color
+              ? 'Change note color'
+              : 'Update note';
+
+    Object.assign(target, next, { updatedAt: new Date().toISOString() });
+    writeFallback(state);
+    recordFallbackHistory(label, target.id, before, state);
+    return target;
   },
 
   async deleteNote(noteId) {
     if (isNativeTauri()) return invoke('delete_note', { noteId });
     const state = readFallback();
+    const target = state.notes.find((n) => n.id === noteId);
+    if (!target) return;
+    const before = cloneDataSlice(state);
     state.notes = state.notes.filter((n) => n.id !== noteId);
     state.tasks = state.tasks.filter((t) => t.noteId !== noteId);
     state.completions = state.completions.filter((c) => c.noteId !== noteId);
     writeFallback(state);
+    recordFallbackHistory(
+      target.kind === 'checklist' ? 'Delete checklist' : 'Delete note',
+      noteId,
+      before,
+      state
+    );
   },
 
   async createTask(input) {
     if (isNativeTauri()) return invoke('create_task', { input });
     const state = readFallback();
+    const before = cloneDataSlice(state);
     const noteTasks = state.tasks.filter((t) => t.noteId === input.noteId);
     const task = {
       id: `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
@@ -277,10 +407,12 @@ export const api = {
       title: input.title.trim(),
       details: (input.details || '').trim(),
       position: noteTasks.length,
+      completed: false,
       createdAt: new Date().toISOString(),
     };
     state.tasks.push(task);
     writeFallback(state);
+    recordFallbackHistory('Add checklist item', input.noteId, before, state);
     return task;
   },
 
@@ -288,52 +420,156 @@ export const api = {
     if (isNativeTauri()) return invoke('update_task', { input });
     const state = readFallback();
     const t = state.tasks.find((item) => item.id === input.id);
-    if (t) {
-      if (input.title !== undefined && input.title.trim()) t.title = input.title.trim();
-      if (input.details !== undefined) t.details = input.details.trim();
-      writeFallback(state);
-    }
+    if (!t) return;
+    const nextTitle = input.title !== undefined && input.title.trim() ? input.title.trim() : t.title;
+    const nextDetails = input.details !== undefined ? input.details.trim() : t.details;
+    if (nextTitle === t.title && nextDetails === t.details) return;
+    const before = cloneDataSlice(state);
+    t.title = nextTitle;
+    t.details = nextDetails;
+    writeFallback(state);
+    recordFallbackHistory('Edit checklist item', t.noteId, before, state);
   },
 
   async deleteTask(taskId) {
     if (isNativeTauri()) return invoke('delete_task', { taskId });
     const state = readFallback();
-    state.tasks = state.tasks.filter((t) => t.id !== taskId);
+    const t = state.tasks.find((item) => item.id === taskId);
+    if (!t) return;
+    const before = cloneDataSlice(state);
+    state.tasks = state.tasks.filter((item) => item.id !== taskId);
+    state.completions = state.completions.filter((c) => c.taskId !== taskId);
     writeFallback(state);
+    recordFallbackHistory('Delete checklist item', t.noteId, before, state);
   },
 
   async reorderTasks(noteId, orderedIds) {
     if (isNativeTauri()) return invoke('reorder_tasks', { noteId, orderedIds });
     const state = readFallback();
+    const currentOrder = state.tasks
+      .filter((t) => t.noteId === noteId)
+      .sort((a, b) => a.position - b.position)
+      .map((t) => t.id);
+    if (
+      currentOrder.length === orderedIds.length &&
+      currentOrder.every((id, i) => id === orderedIds[i])
+    ) {
+      return;
+    }
+    const before = cloneDataSlice(state);
     const map = new Map(orderedIds.map((id, i) => [id, i]));
     state.tasks.forEach((t) => {
       if (t.noteId === noteId && map.has(t.id)) t.position = map.get(t.id);
     });
     writeFallback(state);
+    recordFallbackHistory('Reorder checklist items', noteId, before, state);
   },
 
   async toggleTaskCompletion(noteId, taskId, periodKey) {
     if (isNativeTauri()) return invoke('toggle_task_completion', { noteId, taskId, periodKey });
     const state = readFallback();
+    const note = state.notes.find((n) => n.id === noteId);
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!note || !task) return false;
+    const before = cloneDataSlice(state);
+
+    // Regular (non-recurring) checklist
+    if (note.kind === 'checklist' && !note.recurrence) {
+      task.completed = !task.completed;
+      writeFallback(state);
+      recordFallbackHistory(task.completed ? 'Check item' : 'Uncheck item', noteId, before, state);
+      return task.completed;
+    }
+
+    // Recurring checklist
     const idx = state.completions.findIndex((c) => c.taskId === taskId && c.periodKey === periodKey);
     if (idx >= 0) {
       state.completions.splice(idx, 1);
       writeFallback(state);
+      recordFallbackHistory('Uncheck item', noteId, before, state);
       return false;
     }
-    const note = state.notes.find((n) => n.id === noteId);
-    const task = state.tasks.find((t) => t.id === taskId);
     state.completions.push({
       id: `cmp-${taskId}-${periodKey}`,
       taskId,
       noteId,
-      recurrence: note?.recurrence || 'daily',
+      recurrence: note.recurrence || 'daily',
       periodKey,
-      taskTitleSnapshot: task?.title || 'Task',
+      taskTitleSnapshot: task.title || 'Task',
       completedAt: new Date().toISOString(),
     });
     writeFallback(state);
+    recordFallbackHistory('Check item', noteId, before, state);
     return true;
+  },
+
+  async getHistoryStatus() {
+    if (isNativeTauri()) return invoke('get_history_status');
+    return buildFallbackHistoryStatus(readFallbackHistory());
+  },
+
+  async undo() {
+    if (isNativeTauri()) return invoke('undo_action');
+    const history = readFallbackHistory();
+    if (!history.undo.length) {
+      return {
+        performed: false,
+        label: null,
+        affectedNoteId: null,
+        status: buildFallbackHistoryStatus(history),
+      };
+    }
+    const entry = history.undo.pop();
+    history.redo.push(entry);
+    const state = readFallback();
+    state.notes = entry.before.notes;
+    state.tasks = entry.before.tasks;
+    state.completions = entry.before.completions;
+    writeFallback(state);
+    writeFallbackHistory(history);
+    notifyFallback('history-applied', {
+      action: 'undo',
+      affectedNoteId: entry.affectedNoteId,
+      label: entry.label,
+    });
+    return {
+      performed: true,
+      label: entry.label,
+      affectedNoteId: entry.affectedNoteId,
+      status: buildFallbackHistoryStatus(history),
+    };
+  },
+
+  async redo() {
+    if (isNativeTauri()) return invoke('redo_action');
+    const history = readFallbackHistory();
+    if (!history.redo.length) {
+      return {
+        performed: false,
+        label: null,
+        affectedNoteId: null,
+        status: buildFallbackHistoryStatus(history),
+      };
+    }
+    const entry = history.redo.pop();
+    history.undo.push(entry);
+    const state = readFallback();
+    state.notes = entry.after.notes;
+    state.tasks = entry.after.tasks;
+    state.completions = entry.after.completions;
+    writeFallback(state);
+    writeFallbackHistory(history);
+    notifyFallback('history-applied', {
+      action: 'redo',
+      affectedNoteId: entry.affectedNoteId,
+      label: entry.label,
+    });
+    return {
+      performed: true,
+      label: entry.label,
+      affectedNoteId: entry.affectedNoteId,
+      status: buildFallbackHistoryStatus(history),
+    };
   },
 
   async openNoteWindow(noteId) {
@@ -375,8 +611,15 @@ export const api = {
     const state = readFallback();
     const n = state.notes.find((item) => item.id === noteId);
     if (!n) return false;
+    const before = cloneDataSlice(state);
     n.alwaysOnTop = !n.alwaysOnTop;
     writeFallback(state);
+    recordFallbackHistory(
+      n.alwaysOnTop ? 'Pin note on top' : 'Unpin note from top',
+      noteId,
+      before,
+      state
+    );
     return n.alwaysOnTop;
   },
 
@@ -487,10 +730,11 @@ export const api = {
     if (isNativeTauri()) return invoke('import_backup', { backup });
     writeFallback({
       notes: backup.notes || [],
-      tasks: backup.tasks || [],
+      tasks: (backup.tasks || []).map((t) => ({ completed: false, ...t })),
       completions: backup.completions || [],
       preferences: { ...DEFAULT_PREFERENCES, ...(backup.preferences || {}) },
     });
+    writeFallbackHistory({ undo: [], redo: [] });
   },
 
   async getSystemInfo() {
