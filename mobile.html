@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#f6f7f9" />
+    <title>Smart Sticky Notes</title>
+    <link rel="stylesheet" href="/src/styles/base.css" />
+    <link rel="stylesheet" href="/src/styles/mobile.css" />
+  </head>
+  <body class="mobile-body">
+    <div id="mobile-app" class="mobile-shell">
+      <!-- Top App Bar -->
+      <header id="mobile-header" class="mobile-header">
+        <div class="mobile-header-left">
+          <button
+            id="btn-mobile-back"
+            type="button"
+            class="touch-icon-btn hidden"
+            aria-label="Back to list"
+            title="Back"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m15 18-6-6 6-6" />
+            </svg>
+          </button>
+          <div id="mobile-brand-mark" class="brand-mark" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z" />
+              <path d="M15 3v4a2 2 0 0 0 2 2h4" />
+            </svg>
+          </div>
+          <h1 id="mobile-header-title" class="mobile-header-title">Sticky Notes</h1>
+        </div>
+
+        <div class="mobile-header-actions">
+          <button
+            id="btn-mobile-undo"
+            type="button"
+            class="touch-icon-btn"
+            aria-label="Undo"
+            title="Nothing to undo (Ctrl+Z)"
+            disabled
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 14 4 9l5-5" />
+              <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" />
+            </svg>
+          </button>
+          <button
+            id="btn-mobile-redo"
+            type="button"
+            class="touch-icon-btn"
+            aria-label="Redo"
+            title="Nothing to redo (Ctrl+Y / Ctrl+Shift+Z)"
+            disabled
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m15 14 5-5-5-5" />
+              <path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13" />
+            </svg>
+          </button>
+          <button
+            id="btn-mobile-sync"
+            type="button"
+            class="sync-trigger-btn"
+            aria-label="Synchronization status: Local only"
+            title="Local storage only — tap to view sync settings"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+            <span id="mobile-sync-label" class="sync-trigger-text">Local</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Scrollable Viewport -->
+      <main id="mobile-main" class="mobile-main"></main>
+
+      <!-- Bottom Quick-Create Bar (shown on Notes & Checklists list tabs) -->
+      <div id="mobile-fab-bar" class="mobile-fab-bar">
+        <button id="btn-fab-note" type="button" class="fab-btn fab-secondary">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+          <span>New Note</span>
+        </button>
+        <button id="btn-fab-checklist" type="button" class="fab-btn fab-primary">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 11l3 3L22 4" />
+            <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+          </svg>
+          <span>New Checklist</span>
+        </button>
+      </div>
+
+      <!-- Bottom Tab Navigation -->
+      <nav id="mobile-nav" class="mobile-nav" aria-label="Primary navigation">
+        <button type="button" class="nav-tab active" data-tab="notes">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z" />
+            <path d="M15 3v4a2 2 0 0 0 2 2h4" />
+          </svg>
+          <span>Notes</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="checklists">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m3 17 2 2 4-4" />
+            <path d="m3 7 2 2 4-4" />
+            <path d="M13 6h8" />
+            <path d="M13 12h8" />
+            <path d="M13 18h8" />
+          </svg>
+          <span>Checklists</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="history">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M12 7v5l4 2" />
+          </svg>
+          <span>History</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="settings">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          <span>Settings</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Bottom Sheet: Create Note or Checklist -->
+    <div id="mobile-create-sheet" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="sheet-card">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-head">
+          <h2 id="sheet-title">New Checklist</h2>
+          <button id="sheet-close" type="button" class="touch-icon-btn" aria-label="Close">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <form id="mobile-create-form" class="sheet-form">
+          <div class="segmented" id="m-kind-switch">
+            <button type="button" class="seg-opt active" data-kind="checklist">Checklist</button>
+            <button type="button" class="seg-opt" data-kind="text">Sticky Note</button>
+          </div>
+
+          <div class="field">
+            <label for="m-input-title">Title</label>
+            <input id="m-input-title" class="m-input" type="text" required placeholder="e.g., Daily Essentials" autocomplete="off" />
+          </div>
+
+          <div class="field" id="m-recurrence-field">
+            <label>Checklist Type</label>
+            <div class="segmented four" id="m-recurrence-switch">
+              <button type="button" class="seg-opt" data-rec="none">Regular</button>
+              <button type="button" class="seg-opt active" data-rec="daily">Daily</button>
+              <button type="button" class="seg-opt" data-rec="weekly">Weekly</button>
+              <button type="button" class="seg-opt" data-rec="monthly">Monthly</button>
+            </div>
+            <div class="field-hint" id="m-recurrence-hint">Resets automatically every day at midnight and records history.</div>
+          </div>
+
+          <div class="field" id="m-tasks-field">
+            <label for="m-input-tasks">Initial items (optional, one per line)</label>
+            <textarea id="m-input-tasks" class="m-textarea" rows="3" placeholder="First item&#10;Second item"></textarea>
+          </div>
+
+          <div class="field hidden" id="m-content-field">
+            <label for="m-input-content">Note content</label>
+            <textarea id="m-input-content" class="m-textarea" rows="4" placeholder="Write your note..."></textarea>
+          </div>
+
+          <div class="field">
+            <label>Note color</label>
+            <div class="swatch-row m-swatch-row" id="m-swatches">
+              <button type="button" class="swatch m-swatch" data-color="paper" aria-label="Paper"></button>
+              <button type="button" class="swatch m-swatch selected" data-color="butter" aria-label="Butter"></button>
+              <button type="button" class="swatch m-swatch" data-color="sage" aria-label="Sage"></button>
+              <button type="button" class="swatch m-swatch" data-color="sky" aria-label="Sky"></button>
+              <button type="button" class="swatch m-swatch" data-color="rose" aria-label="Blush"></button>
+              <button type="button" class="swatch m-swatch" data-color="lavender" aria-label="Mist"></button>
+            </div>
+          </div>
+
+          <div class="sheet-actions">
+            <button id="sheet-cancel" type="button" class="m-btn m-btn-secondary">Cancel</button>
+            <button type="submit" class="m-btn m-btn-primary">Create</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Bottom Sheet: Pairing Info (Honest Phase 2 LAN Sync Preparation) -->
+    <div id="mobile-pair-sheet" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pair-sheet-title">
+      <div class="sheet-card">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-head">
+          <h2 id="pair-sheet-title">Linux ↔ Android LAN Sync</h2>
+          <button id="pair-sheet-close" type="button" class="touch-icon-btn" aria-label="Close">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+        <div class="sheet-info-body">
+          <p class="sheet-info-text">
+            Local-network synchronization between your Linux desktop and Android device is prepared at the database layer (stable UUIDs, version tracking, tombstones, device ID, and change cursors), but the LAN transport and pairing protocol have not been activated yet.
+          </p>
+          <p class="sheet-info-text">
+            All notes, checklists, and history created right now are stored safely in your device's private SQLite database and are already tracked for future synchronization without needing migration.
+          </p>
+          <div class="sheet-actions">
+            <button id="pair-sheet-ok" type="button" class="m-btn m-btn-primary" style="flex: 1;">Got it</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="mobile-toast" class="mobile-toast" role="status" aria-live="polite"></div>
+    <input id="mobile-import-input" type="file" accept="application/json,.json" style="display: none;" />
+
+    <script type="module" src="/src/js/mobile.js"></script>
+  </body>
+</html>

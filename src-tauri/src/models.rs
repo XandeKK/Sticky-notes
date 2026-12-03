@@ -264,6 +264,7 @@ pub struct SystemInfo {
     pub monitors: Vec<MonitorInfo>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarGeometrySnapshot {
@@ -298,3 +299,15 @@ pub struct UndoRedoResult {
     pub affected_note_id: Option<String>,
     pub status: HistoryStatus,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformInfo {
+    pub platform: String, // "linux" | "android" | "desktop"
+    pub is_mobile: bool,
+    pub supports_multi_window: bool,
+    pub supports_sidebar: bool,
+    pub supports_system_tray: bool,
+    pub supports_global_shortcut: bool,
+}
+

@@ -753,4 +753,93 @@ export const api = {
     if (isNativeTauri()) return invoke('send_daily_reminder');
     return 0;
   },
+
+  async getPlatformInfo() {
+    if (isNativeTauri()) return invoke('get_platform_info');
+    const isMobilePage =
+      typeof window !== 'undefined' &&
+      (window.location.pathname.endsWith('/mobile.html') ||
+        window.matchMedia?.('(max-width: 640px)').matches);
+    return {
+      platform: isMobilePage ? 'android' : 'linux',
+      isMobile: isMobilePage,
+      supportsMultiWindow: !isMobilePage,
+      supportsSidebar: !isMobilePage,
+      supportsSystemTray: !isMobilePage,
+      supportsGlobalShortcut: !isMobilePage,
+    };
+  },
+
+  async getSyncStatus() {
+    if (isNativeTauri()) return invoke('get_sync_status');
+    const state = readFallback();
+    const deviceKey = 'smart_sticky_notes_fallback_device_v1';
+    let device = null;
+    try {
+      device = JSON.parse(window.localStorage.getItem(deviceKey) || 'null');
+    } catch {
+      device = null;
+    }
+    if (!device) {
+      const isMobilePage = window.location.pathname.endsWith('/mobile.html');
+      device = {
+        deviceId: `dev-${Math.random().toString(16).slice(2, 14)}`,
+        deviceName: isMobilePage ? 'Android Preview' : 'Linux Desktop Preview',
+        platform: isMobilePage ? 'android' : 'linux',
+        role: isMobilePage ? 'client' : 'server',
+      };
+      try {
+        window.localStorage.setItem(deviceKey, JSON.stringify(device));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    const tracked =
+      (state.notes?.length || 0) +
+      (state.tasks?.length || 0) +
+      (state.completions?.length || 0);
+    return {
+      protocolImplemented: false,
+      state: 'not_configured',
+      stateLabel: 'Local only (LAN sync protocol pending)',
+      connectionStatus: 'Not paired',
+      deviceId: device.deviceId,
+      deviceName: device.deviceName,
+      platform: device.platform,
+      role: device.role,
+      pairedPeerId: null,
+      pairedPeerName: null,
+      pairedPeerHost: null,
+      lastSyncAt: null,
+      trackedEntities: tracked,
+      tombstoneCount: 0,
+      latestChangeSeq: tracked,
+      pendingChanges: tracked,
+      conflictCount: 0,
+      protocolVersion: 1,
+    };
+  },
+
+  async updateDeviceName(deviceName) {
+    if (isNativeTauri()) return invoke('update_device_name', { deviceName });
+    const status = await this.getSyncStatus();
+    const trimmed = String(deviceName || '').trim();
+    if (trimmed) {
+      status.deviceName = trimmed;
+      try {
+        window.localStorage.setItem(
+          'smart_sticky_notes_fallback_device_v1',
+          JSON.stringify({
+            deviceId: status.deviceId,
+            deviceName: trimmed,
+            platform: status.platform,
+            role: status.role,
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    return status;
+  },
 };

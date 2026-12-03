@@ -77,6 +77,7 @@ impl HistoryAction {
 /// Native window lifecycle side-effects produced by an Undo or Redo operation,
 /// applied by `main.rs` after the SQLite transaction commits.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum WindowSyncAction {
     OpenNote(StickyNote),
     CloseNote(String),

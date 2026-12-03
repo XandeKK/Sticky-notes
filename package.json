@@ -8,6 +8,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "tauri:android:init": "tauri android init",
+    "tauri:android:dev": "tauri android dev",
+    "tauri:android:build": "tauri android build",
+    "tauri:android:build:debug": "tauri android build --debug --apk",
+    "tauri:android:build:apk": "tauri android build --apk",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"
   },

@@ -62,3 +62,41 @@ CREATE TABLE IF NOT EXISTS undo_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_undo_history_stack_id ON undo_history(stack, id);
+
+-- Local-network Linux <-> Android synchronization metadata (kept separate from note content)
+CREATE TABLE IF NOT EXISTS sync_device (
+    device_id TEXT PRIMARY KEY,
+    device_name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('server', 'client')),
+    paired_peer_id TEXT,
+    paired_peer_name TEXT,
+    paired_peer_host TEXT,
+    protocol_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_metadata (
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'task', 'completion')),
+    entity_id TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    origin_device_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    change_seq INTEGER NOT NULL,
+    PRIMARY KEY (entity_type, entity_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_metadata_change_seq ON sync_metadata(change_seq);
+CREATE INDEX IF NOT EXISTS idx_sync_metadata_deleted ON sync_metadata(entity_type, deleted_at);
+
+CREATE TABLE IF NOT EXISTS sync_cursors (
+    peer_device_id TEXT PRIMARY KEY,
+    peer_name TEXT NOT NULL,
+    last_pushed_seq INTEGER NOT NULL DEFAULT 0,
+    last_pulled_cursor TEXT,
+    last_sync_at TEXT,
+    last_sync_status TEXT NOT NULL DEFAULT 'not_configured',
+    conflict_count INTEGER NOT NULL DEFAULT 0
+);
+

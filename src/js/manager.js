@@ -14,6 +14,7 @@ const state = {
   completions: [],
   preferences: { ...DEFAULT_PREFERENCES },
   systemInfo: null,
+  syncStatus: null,
   activeTab: ['notes', 'history', 'archive', 'settings'].includes(initialTabParam)
     ? initialTabParam
     : 'notes',
@@ -530,7 +531,9 @@ function renderArchiveTab() {
 
 async function refreshSystemInfo() {
   try {
-    state.systemInfo = await api.getSystemInfo();
+    const [info, sync] = await Promise.all([api.getSystemInfo(), api.getSyncStatus()]);
+    state.systemInfo = info;
+    state.syncStatus = sync;
   } catch (err) {
     console.warn('[manager] failed to refresh system info:', err);
   }
@@ -851,6 +854,58 @@ function renderSettingsTab() {
           </div>
         </section>
 
+        <div class="settings-section-title">Synchronization (Linux ↔ Android LAN Sync)</div>
+        <section class="settings-group">
+          ${(() => {
+            const sync = state.syncStatus || {
+              protocolImplemented: false,
+              stateLabel: 'Local only (LAN sync protocol pending)',
+              connectionStatus: 'Not paired',
+              deviceId: 'Initializing...',
+              deviceName: 'Linux Desktop',
+              role: 'server',
+              lastSyncAt: null,
+              trackedEntities: 0,
+              tombstoneCount: 0,
+              latestChangeSeq: 0,
+            };
+            const roleLabel = sync.role === 'server' ? 'Linux Desktop (Server)' : 'Mobile (Client)';
+            return `
+              <div class="settings-row">
+                <div class="settings-row-text">
+                  <div class="settings-label">Sync Status</div>
+                  <div class="settings-hint">Connection: ${escapeHtml(sync.connectionStatus)} · Last Sync: ${escapeHtml(sync.lastSyncAt || 'Never')} · Role: ${escapeHtml(roleLabel)}</div>
+                </div>
+                <div class="settings-control">
+                  <span style="font-size: 12px; color: var(--text-secondary);">${escapeHtml(sync.stateLabel)}</span>
+                </div>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-row-text">
+                  <div class="settings-label">Device Name &amp; ID</div>
+                  <div class="settings-hint tabular">ID: ${escapeHtml(sync.deviceId)} · Tracked: ${sync.trackedEntities} · Tombstones: ${sync.tombstoneCount} · Seq #${sync.latestChangeSeq}</div>
+                </div>
+                <div class="settings-control">
+                  <input id="pref-device-name" class="search-input" style="width: 170px; padding: 5px 8px; font-size: 12.5px;" type="text" value="${escapeHtml(sync.deviceName || 'Linux Desktop')}" aria-label="Device name" />
+                  <button id="btn-save-device-name" type="button" class="btn btn-secondary" style="padding: 4px 9px; font-size: 11.5px;">Save</button>
+                </div>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-row-text">
+                  <div class="settings-label">Pair Android Device</div>
+                  <div class="settings-hint">SQLite UUID, version, and tombstone tracking is active; LAN transport pairing will be enabled in Phase 2</div>
+                </div>
+                <div class="settings-control">
+                  <button id="btn-pair-device" type="button" class="btn btn-secondary" style="padding: 4px 10px; font-size: 11.5px;">Pair Device</button>
+                  <button id="btn-manual-sync" type="button" class="btn btn-secondary" style="padding: 4px 10px; font-size: 11.5px;" ${sync.protocolImplemented ? '' : 'disabled'} title="Disabled until Phase 2 LAN sync transport is implemented">Sync Now</button>
+                </div>
+              </div>
+            `;
+          })()}
+        </section>
+
         <div class="settings-section-title">System & Native Window Diagnostics</div>
         <div class="system-meta">
           <div class="system-meta-line"><strong>Display Server:</strong> ${escapeHtml(info.displayServer)} · <strong>Desktop:</strong> ${escapeHtml(info.desktopEnv)}</div>
@@ -1007,6 +1062,28 @@ function renderSettingsTab() {
   mainEl.querySelector('#btn-test-notif')?.addEventListener('click', async () => {
     const pending = await api.sendDailyReminder();
     showToast(pending > 0 ? `${pending} daily task(s) still pending.` : 'All daily tasks completed.');
+  });
+
+  // Synchronization settings controls
+  mainEl.querySelector('#btn-save-device-name')?.addEventListener('click', async () => {
+    const input = mainEl.querySelector('#pref-device-name');
+    const name = input ? input.value.trim() : '';
+    if (!name) return;
+    const scrollEl = mainEl.querySelector('#settings-scroll');
+    const savedScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+    try {
+      state.syncStatus = await api.updateDeviceName(name);
+      render();
+      const nextScrollEl = mainEl.querySelector('#settings-scroll');
+      if (nextScrollEl) nextScrollEl.scrollTop = savedScrollTop;
+      showToast('Device name saved.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save device name.');
+    }
+  });
+
+  mainEl.querySelector('#btn-pair-device')?.addEventListener('click', () => {
+    showToast('Local sync metadata is ready. LAN pairing transport is scheduled for Phase 2.');
   });
 
   // Fixed footer actions
@@ -1317,7 +1394,7 @@ importInput.addEventListener('change', async (e) => {
 
 // Initialize Manager window
 (async function init() {
-  state.systemInfo = await api.getSystemInfo();
+  await refreshSystemInfo();
   const initialVis = await api.getSidebarVisibility();
   if (['hidden', 'collapsed', 'expanded'].includes(initialVis)) {
     state.sidebarVisibility = initialVis;

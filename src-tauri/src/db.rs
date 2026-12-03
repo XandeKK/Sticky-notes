@@ -5,6 +5,10 @@ use crate::models::{
     UpdateTaskInput,
 };
 use crate::recurrence::period_key_for_date;
+use crate::sync::{
+    current_platform_name, default_device_name, default_device_role, SyncStatusSummary,
+    SYNC_PROTOCOL_VERSION,
+};
 use chrono::{Duration, Local, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Result, Transaction};
 use std::fs;
@@ -21,6 +25,60 @@ fn normalize_checklist_recurrence(rec: Option<String>) -> Option<String> {
         Some("monthly") => Some("monthly".to_string()),
         _ => None,
     }
+}
+
+fn next_change_seq_on_conn(conn: &Connection) -> Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(change_seq), 0) + 1 FROM sync_metadata",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn record_sync_upsert_on_conn(
+    conn: &Connection,
+    device_id: &str,
+    entity_type: &str,
+    entity_id: &str,
+    now: &str,
+) -> Result<()> {
+    let seq = next_change_seq_on_conn(conn)?;
+    conn.execute(
+        "INSERT INTO sync_metadata (
+            entity_type, entity_id, version, origin_device_id, updated_at, deleted_at, change_seq
+         ) VALUES (?1, ?2, 1, ?3, ?4, NULL, ?5)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+            version = sync_metadata.version + 1,
+            origin_device_id = excluded.origin_device_id,
+            updated_at = excluded.updated_at,
+            deleted_at = NULL,
+            change_seq = excluded.change_seq",
+        params![entity_type, entity_id, device_id, now, seq],
+    )?;
+    Ok(())
+}
+
+fn record_sync_tombstone_on_conn(
+    conn: &Connection,
+    device_id: &str,
+    entity_type: &str,
+    entity_id: &str,
+    now: &str,
+) -> Result<()> {
+    let seq = next_change_seq_on_conn(conn)?;
+    conn.execute(
+        "INSERT INTO sync_metadata (
+            entity_type, entity_id, version, origin_device_id, updated_at, deleted_at, change_seq
+         ) VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+            version = sync_metadata.version + 1,
+            origin_device_id = excluded.origin_device_id,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            change_seq = excluded.change_seq",
+        params![entity_type, entity_id, device_id, now, seq],
+    )?;
+    Ok(())
 }
 
 fn push_history_on_conn(conn: &Connection, label: &str, action: &HistoryAction) -> Result<()> {
@@ -112,23 +170,39 @@ fn describe_note_update(before: &StickyNote, after: &StickyNote) -> &'static str
 pub struct Database {
     conn: Connection,
     path: PathBuf,
+    device_id: String,
 }
 
 impl Database {
-    pub fn open_default() -> Result<Self> {
-        let mut dir: PathBuf = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-        dir.push("smart-sticky-notes");
-        let _ = fs::create_dir_all(&dir);
-        let db_path = dir.join("notes.db");
+    /// Opens or creates the local SQLite database at an explicit filesystem path.
+    /// Used directly on Android (private app storage from `app.path().app_local_data_dir()`)
+    /// and delegated to by `open_default()` on desktop platforms.
+    pub fn open_at_path(db_path: PathBuf) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(INIT_SQL)?;
         let mut db = Self {
             conn,
             path: db_path,
+            device_id: String::new(),
         };
         db.run_migrations()?;
+        db.device_id = db.ensure_sync_device()?;
         db.seed_if_empty()?;
+        db.backfill_sync_metadata()?;
         Ok(db)
+    }
+
+    /// Desktop default path (`~/.local/share/smart-sticky-notes/notes.db` on Linux),
+    /// preserved identically so existing Linux desktop installations keep their data.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn open_default() -> Result<Self> {
+        let mut dir: PathBuf = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+        dir.push("smart-sticky-notes");
+        let db_path = dir.join("notes.db");
+        Self::open_at_path(db_path)
     }
 
     /// Safely migrates existing user SQLite databases in-place without disturbing existing notes,
@@ -156,9 +230,156 @@ impl Database {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_undo_history_stack_id
-                ON undo_history(stack, id DESC);",
+                ON undo_history(stack, id DESC);
+
+            CREATE TABLE IF NOT EXISTS sync_device (
+                device_id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('server', 'client')),
+                paired_peer_id TEXT,
+                paired_peer_name TEXT,
+                paired_peer_host TEXT,
+                protocol_version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_metadata (
+                entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'task', 'completion')),
+                entity_id TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                origin_device_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT,
+                change_seq INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_metadata_change_seq
+                ON sync_metadata(change_seq);
+            CREATE INDEX IF NOT EXISTS idx_sync_metadata_deleted
+                ON sync_metadata(entity_type, deleted_at);
+
+            CREATE TABLE IF NOT EXISTS sync_cursors (
+                peer_device_id TEXT PRIMARY KEY,
+                peer_name TEXT NOT NULL,
+                last_pushed_seq INTEGER NOT NULL DEFAULT 0,
+                last_pulled_cursor TEXT,
+                last_sync_at TEXT,
+                last_sync_status TEXT NOT NULL DEFAULT 'not_configured',
+                conflict_count INTEGER NOT NULL DEFAULT 0
+            );",
         )?;
 
+        Ok(())
+    }
+
+    fn ensure_sync_device(&self) -> Result<String> {
+        let existing: Option<String> = self
+            .conn
+            .query_row("SELECT device_id FROM sync_device LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+
+        let new_id = format!("dev-{}", Uuid::new_v4().simple());
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO sync_device (
+                device_id, device_name, platform, role,
+                paired_peer_id, paired_peer_name, paired_peer_host,
+                protocol_version, created_at
+            ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?6)",
+            params![
+                new_id,
+                default_device_name(),
+                current_platform_name(),
+                default_device_role(),
+                SYNC_PROTOCOL_VERSION,
+                now
+            ],
+        )?;
+        Ok(new_id)
+    }
+
+    /// Ensures every pre-existing or newly seeded note, task, and completion record has a
+    /// corresponding `sync_metadata` tracking row (idempotent across upgrades).
+    fn backfill_sync_metadata(&mut self) -> Result<()> {
+        let missing_notes: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT n.id, n.updated_at FROM notes n
+                 LEFT JOIN sync_metadata m ON m.entity_type = 'note' AND m.entity_id = n.id
+                 WHERE m.entity_id IS NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>>>()?;
+            rows
+        };
+
+        let missing_tasks: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.id, t.created_at FROM tasks t
+                 LEFT JOIN sync_metadata m ON m.entity_type = 'task' AND m.entity_id = t.id
+                 WHERE m.entity_id IS NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>>>()?;
+            rows
+        };
+
+        let missing_completions: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT c.id, c.completed_at FROM task_completions c
+                 LEFT JOIN sync_metadata m ON m.entity_type = 'completion' AND m.entity_id = c.id
+                 WHERE m.entity_id IS NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>>>()?;
+            rows
+        };
+
+        if missing_notes.is_empty() && missing_tasks.is_empty() && missing_completions.is_empty() {
+            return Ok(());
+        }
+
+        let device_id = self.device_id.clone();
+        let tx = self.conn.transaction()?;
+        let mut seq = next_change_seq_on_conn(&tx)?;
+
+        for (id, updated_at) in missing_notes {
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_metadata (
+                    entity_type, entity_id, version, origin_device_id, updated_at, deleted_at, change_seq
+                 ) VALUES ('note', ?1, 1, ?2, ?3, NULL, ?4)",
+                params![id, device_id, updated_at, seq],
+            )?;
+            seq += 1;
+        }
+        for (id, created_at) in missing_tasks {
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_metadata (
+                    entity_type, entity_id, version, origin_device_id, updated_at, deleted_at, change_seq
+                 ) VALUES ('task', ?1, 1, ?2, ?3, NULL, ?4)",
+                params![id, device_id, created_at, seq],
+            )?;
+            seq += 1;
+        }
+        for (id, completed_at) in missing_completions {
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_metadata (
+                    entity_type, entity_id, version, origin_device_id, updated_at, deleted_at, change_seq
+                 ) VALUES ('completion', ?1, 1, ?2, ?3, NULL, ?4)",
+                params![id, device_id, completed_at, seq],
+            )?;
+            seq += 1;
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -227,7 +448,7 @@ impl Database {
             )?;
         }
 
-        // Starter Monthly Checklist (hidden initially so desktop stays tidy, easy to open)
+        // Starter Monthly Checklist (hidden initially on desktop so workspace stays tidy)
         tx.execute(
             "INSERT INTO notes (
                 id, title, kind, content, recurrence, color, pinned, archived,
@@ -258,7 +479,7 @@ impl Database {
             params![
                 "note-text-1",
                 "Scratchpad",
-                "Quick Linux notes:\n- Drag any sticky note by its top bar\n- Pin notes to stay Always on Top\n- Press Ctrl+Alt+N anywhere to create a note",
+                "Quick notes:\n- Capture ideas and checklists locally in SQLite\n- Daily, Weekly, and Monthly checklists reset automatically\n- Regular checklists keep completed items permanently",
                 now_iso
             ],
         )?;
@@ -495,6 +716,105 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_sync_status(&self) -> Result<SyncStatusSummary> {
+        let (device_id, device_name, platform, role, paired_peer_id, paired_peer_name, paired_peer_host, protocol_version): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i32,
+        ) = self.conn.query_row(
+            "SELECT device_id, device_name, platform, role,
+                    paired_peer_id, paired_peer_name, paired_peer_host, protocol_version
+             FROM sync_device LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )?;
+
+        let tracked_entities: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sync_metadata WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let tombstone_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sync_metadata WHERE deleted_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let latest_change_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(change_seq), 0) FROM sync_metadata",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let cursor_row: Option<(i64, Option<String>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT last_pushed_seq, last_sync_at, conflict_count
+                 FROM sync_cursors
+                 ORDER BY last_sync_at DESC
+                 LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let (last_pushed_seq, last_sync_at, conflict_count) =
+            cursor_row.unwrap_or((0, None, 0));
+
+        let pending_changes: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sync_metadata WHERE change_seq > ?1",
+            params![last_pushed_seq],
+            |row| row.get(0),
+        )?;
+
+        Ok(SyncStatusSummary {
+            protocol_implemented: false,
+            state: "not_configured".to_string(),
+            state_label: "Local only (LAN sync protocol pending)".to_string(),
+            connection_status: "Not paired".to_string(),
+            device_id,
+            device_name,
+            platform,
+            role,
+            paired_peer_id,
+            paired_peer_name,
+            paired_peer_host,
+            last_sync_at,
+            tracked_entities: tracked_entities.max(0) as usize,
+            tombstone_count: tombstone_count.max(0) as usize,
+            latest_change_seq,
+            pending_changes: pending_changes.max(0) as usize,
+            conflict_count: conflict_count.max(0) as usize,
+            protocol_version,
+        })
+    }
+
+    pub fn update_device_name(&self, new_name: &str) -> Result<SyncStatusSummary> {
+        let trimmed = new_name.trim();
+        if !trimmed.is_empty() {
+            self.conn.execute(
+                "UPDATE sync_device SET device_name = ?1 WHERE device_id = ?2",
+                params![trimmed, self.device_id],
+            )?;
+        }
+        self.get_sync_status()
+    }
+
     pub fn create_note(&mut self, input: CreateNoteInput) -> Result<StickyNote> {
         let prefs = self.get_preferences()?;
         let active_count: i32 = self.conn.query_row(
@@ -553,6 +873,7 @@ impl Database {
             updated_at: now.clone(),
         };
 
+        let device_id = self.device_id.clone();
         let mut created_tasks: Vec<TaskItem> = Vec::new();
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -576,6 +897,7 @@ impl Database {
                 created_note.created_at
             ],
         )?;
+        record_sync_upsert_on_conn(&tx, &device_id, "note", &created_note.id, &now)?;
 
         if let Some(initial_tasks) = input.initial_tasks {
             let mut pos = 0i32;
@@ -590,6 +912,7 @@ impl Database {
                      VALUES (?1, ?2, ?3, '', ?4, 0, ?5)",
                     params![tid, id, trimmed, pos, now],
                 )?;
+                record_sync_upsert_on_conn(&tx, &device_id, "task", &tid, &now)?;
                 created_tasks.push(TaskItem {
                     id: tid,
                     note_id: id.clone(),
@@ -674,6 +997,7 @@ impl Database {
 
         after.updated_at = Utc::now().to_rfc3339();
         let label = describe_note_update(&before, &after);
+        let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -694,6 +1018,7 @@ impl Database {
                 after.updated_at
             ],
         )?;
+        record_sync_upsert_on_conn(&tx, &device_id, "note", &after.id, &after.updated_at)?;
 
         push_history_on_conn(
             &tx,
@@ -708,6 +1033,7 @@ impl Database {
         Ok(Some(after))
     }
 
+    #[allow(dead_code)]
     pub fn update_window_position(&self, note_id: &str, x: i32, y: i32) -> Result<()> {
         self.conn.execute(
             "UPDATE notes SET x = ?2, y = ?3 WHERE id = ?1",
@@ -716,6 +1042,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn update_window_size(&self, note_id: &str, width: i32, height: i32) -> Result<()> {
         self.conn.execute(
             "UPDATE notes SET width = ?2, height = ?3 WHERE id = ?1 AND is_shaded = 0",
@@ -724,6 +1051,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn set_note_hidden(&self, note_id: &str, hidden: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE notes SET is_hidden = ?2 WHERE id = ?1",
@@ -732,6 +1060,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn set_note_always_on_top(&self, note_id: &str, always_on_top: bool) -> Result<()> {
         let Some(before) = self.get_note(note_id)? else {
             return Ok(());
@@ -747,6 +1076,7 @@ impl Database {
             "UPDATE notes SET always_on_top = ?2, updated_at = ?3 WHERE id = ?1",
             params![note_id, always_on_top as i32, after.updated_at],
         )?;
+        record_sync_upsert_on_conn(&self.conn, &self.device_id, "note", note_id, &after.updated_at)?;
 
         let label = if always_on_top {
             "Pin note on top"
@@ -757,6 +1087,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn set_note_shaded(&self, note_id: &str, shaded: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE notes SET is_shaded = ?2 WHERE id = ?1",
@@ -774,8 +1105,18 @@ impl Database {
         } else {
             "Delete note"
         };
+        let now = Utc::now().to_rfc3339();
+        let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
+        // Record tombstones for the note, its tasks, and its completion records before cascade delete
+        record_sync_tombstone_on_conn(&tx, &device_id, "note", &snapshot.note.id, &now)?;
+        for task in &snapshot.tasks {
+            record_sync_tombstone_on_conn(&tx, &device_id, "task", &task.id, &now)?;
+        }
+        for cmp in &snapshot.completions {
+            record_sync_tombstone_on_conn(&tx, &device_id, "completion", &cmp.id, &now)?;
+        }
         tx.execute("DELETE FROM notes WHERE id = ?1", params![note_id])?;
         push_history_on_conn(&tx, label, &HistoryAction::DeleteNote { snapshot })?;
         tx.commit()?;
@@ -802,6 +1143,7 @@ impl Database {
             completed: false,
             created_at: now.clone(),
         };
+        let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -820,6 +1162,8 @@ impl Database {
             "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
             params![task.note_id, now],
         )?;
+        record_sync_upsert_on_conn(&tx, &device_id, "task", &task.id, &now)?;
+        record_sync_upsert_on_conn(&tx, &device_id, "note", &task.note_id, &now)?;
         push_history_on_conn(
             &tx,
             "Add checklist item",
@@ -852,6 +1196,7 @@ impl Database {
         after.title = next_title;
         after.details = next_details;
         let now = Utc::now().to_rfc3339();
+        let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -862,6 +1207,7 @@ impl Database {
             "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
             params![after.note_id, now],
         )?;
+        record_sync_upsert_on_conn(&tx, &device_id, "task", &after.id, &now)?;
         push_history_on_conn(
             &tx,
             "Edit checklist item",
@@ -877,8 +1223,13 @@ impl Database {
         };
         let completions = self.get_completions_for_task(task_id)?;
         let now = Utc::now().to_rfc3339();
+        let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
+        record_sync_tombstone_on_conn(&tx, &device_id, "task", &task.id, &now)?;
+        for cmp in &completions {
+            record_sync_tombstone_on_conn(&tx, &device_id, "completion", &cmp.id, &now)?;
+        }
         tx.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
         tx.execute(
             "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
@@ -911,6 +1262,7 @@ impl Database {
             .map(|(idx, tid)| (tid.clone(), idx as i32))
             .collect();
         let now = Utc::now().to_rfc3339();
+        let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
         for (idx, tid) in ordered_ids.iter().enumerate() {
@@ -918,6 +1270,7 @@ impl Database {
                 "UPDATE tasks SET position = ?1 WHERE id = ?2 AND note_id = ?3",
                 params![idx as i32, tid, note_id],
             )?;
+            record_sync_upsert_on_conn(&tx, &device_id, "task", tid, &now)?;
         }
         tx.execute(
             "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
@@ -954,6 +1307,7 @@ impl Database {
             return Ok(false);
         };
         let now = Utc::now().to_rfc3339();
+        let device_id = self.device_id.clone();
 
         // Non-recurring Regular Checklist
         if note.kind == "checklist" && note.recurrence.is_none() {
@@ -974,6 +1328,7 @@ impl Database {
                 "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
                 params![note_id, now],
             )?;
+            record_sync_upsert_on_conn(&tx, &device_id, "task", task_id, &now)?;
             push_history_on_conn(
                 &tx,
                 label,
@@ -1010,6 +1365,7 @@ impl Database {
                 "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
                 params![note_id, now],
             )?;
+            record_sync_tombstone_on_conn(&tx, &device_id, "completion", &record.id, &now)?;
             push_history_on_conn(
                 &tx,
                 "Uncheck item",
@@ -1052,6 +1408,7 @@ impl Database {
             "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
             params![note_id, now],
         )?;
+        record_sync_upsert_on_conn(&tx, &device_id, "completion", &new_record.id, &now)?;
         push_history_on_conn(
             &tx,
             "Check item",
@@ -1105,7 +1462,12 @@ impl Database {
         })
     }
 
-    fn insert_note_snapshot_in_tx(tx: &Transaction<'_>, snapshot: &NoteSnapshot) -> Result<()> {
+    fn insert_note_snapshot_in_tx(
+        tx: &Transaction<'_>,
+        device_id: &str,
+        snapshot: &NoteSnapshot,
+        now: &str,
+    ) -> Result<()> {
         let note = &snapshot.note;
         tx.execute(
             "INSERT OR REPLACE INTO notes (
@@ -1133,6 +1495,7 @@ impl Database {
                 note.updated_at
             ],
         )?;
+        record_sync_upsert_on_conn(tx, device_id, "note", &note.id, now)?;
 
         for task in &snapshot.tasks {
             tx.execute(
@@ -1148,6 +1511,7 @@ impl Database {
                     task.created_at
                 ],
             )?;
+            record_sync_upsert_on_conn(tx, device_id, "task", &task.id, now)?;
         }
 
         for cmp in &snapshot.completions {
@@ -1165,6 +1529,7 @@ impl Database {
                     cmp.completed_at
                 ],
             )?;
+            record_sync_upsert_on_conn(tx, device_id, "completion", &cmp.id, now)?;
         }
 
         Ok(())
@@ -1172,6 +1537,7 @@ impl Database {
 
     fn apply_action_in_tx(
         tx: &Transaction<'_>,
+        device_id: &str,
         action: &HistoryAction,
         is_undo: bool,
     ) -> Result<Vec<WindowSyncAction>> {
@@ -1181,10 +1547,14 @@ impl Database {
         match action {
             HistoryAction::CreateNote { snapshot } => {
                 if is_undo {
+                    record_sync_tombstone_on_conn(tx, device_id, "note", &snapshot.note.id, &now)?;
+                    for t in &snapshot.tasks {
+                        record_sync_tombstone_on_conn(tx, device_id, "task", &t.id, &now)?;
+                    }
                     tx.execute("DELETE FROM notes WHERE id = ?1", params![snapshot.note.id])?;
                     window_actions.push(WindowSyncAction::CloseNote(snapshot.note.id.clone()));
                 } else {
-                    Self::insert_note_snapshot_in_tx(tx, snapshot)?;
+                    Self::insert_note_snapshot_in_tx(tx, device_id, snapshot, &now)?;
                     if !snapshot.note.archived && !snapshot.note.is_hidden {
                         window_actions.push(WindowSyncAction::OpenNote(snapshot.note.clone()));
                     }
@@ -1192,11 +1562,18 @@ impl Database {
             }
             HistoryAction::DeleteNote { snapshot } => {
                 if is_undo {
-                    Self::insert_note_snapshot_in_tx(tx, snapshot)?;
+                    Self::insert_note_snapshot_in_tx(tx, device_id, snapshot, &now)?;
                     if !snapshot.note.archived && !snapshot.note.is_hidden {
                         window_actions.push(WindowSyncAction::OpenNote(snapshot.note.clone()));
                     }
                 } else {
+                    record_sync_tombstone_on_conn(tx, device_id, "note", &snapshot.note.id, &now)?;
+                    for t in &snapshot.tasks {
+                        record_sync_tombstone_on_conn(tx, device_id, "task", &t.id, &now)?;
+                    }
+                    for c in &snapshot.completions {
+                        record_sync_tombstone_on_conn(tx, device_id, "completion", &c.id, &now)?;
+                    }
                     tx.execute("DELETE FROM notes WHERE id = ?1", params![snapshot.note.id])?;
                     window_actions.push(WindowSyncAction::CloseNote(snapshot.note.id.clone()));
                 }
@@ -1225,6 +1602,7 @@ impl Database {
                         now
                     ],
                 )?;
+                record_sync_upsert_on_conn(tx, device_id, "note", &target.id, &now)?;
 
                 if target.always_on_top != other.always_on_top {
                     window_actions.push(WindowSyncAction::SetAlwaysOnTop(
@@ -1240,6 +1618,7 @@ impl Database {
             }
             HistoryAction::CreateTask { task } => {
                 if is_undo {
+                    record_sync_tombstone_on_conn(tx, device_id, "task", &task.id, &now)?;
                     tx.execute("DELETE FROM tasks WHERE id = ?1", params![task.id])?;
                 } else {
                     tx.execute(
@@ -1255,6 +1634,7 @@ impl Database {
                             task.created_at
                         ],
                     )?;
+                    record_sync_upsert_on_conn(tx, device_id, "task", &task.id, &now)?;
                 }
                 tx.execute(
                     "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
@@ -1276,6 +1656,7 @@ impl Database {
                             task.created_at
                         ],
                     )?;
+                    record_sync_upsert_on_conn(tx, device_id, "task", &task.id, &now)?;
                     for cmp in completions {
                         tx.execute(
                             "INSERT OR REPLACE INTO task_completions (
@@ -1291,8 +1672,13 @@ impl Database {
                                 cmp.completed_at
                             ],
                         )?;
+                        record_sync_upsert_on_conn(tx, device_id, "completion", &cmp.id, &now)?;
                     }
                 } else {
+                    record_sync_tombstone_on_conn(tx, device_id, "task", &task.id, &now)?;
+                    for cmp in completions {
+                        record_sync_tombstone_on_conn(tx, device_id, "completion", &cmp.id, &now)?;
+                    }
                     tx.execute("DELETE FROM tasks WHERE id = ?1", params![task.id])?;
                 }
                 tx.execute(
@@ -1310,6 +1696,7 @@ impl Database {
                     "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
                     params![target.note_id, now],
                 )?;
+                record_sync_upsert_on_conn(tx, device_id, "task", &target.id, &now)?;
             }
             HistoryAction::ReorderTasks {
                 note_id,
@@ -1322,6 +1709,7 @@ impl Database {
                         "UPDATE tasks SET position = ?1 WHERE id = ?2 AND note_id = ?3",
                         params![pos, tid, note_id],
                     )?;
+                    record_sync_upsert_on_conn(tx, device_id, "task", tid, &now)?;
                 }
                 tx.execute(
                     "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
@@ -1347,6 +1735,7 @@ impl Database {
                     "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
                     params![note_id, now],
                 )?;
+                record_sync_upsert_on_conn(tx, device_id, "task", task_id, &now)?;
             }
             HistoryAction::ToggleRecurringTask {
                 note_id,
@@ -1356,6 +1745,7 @@ impl Database {
                 after_record,
             } => {
                 let target_record = if is_undo { before_record } else { after_record };
+                let removed_record = if is_undo { after_record } else { before_record };
                 tx.execute(
                     "DELETE FROM task_completions WHERE task_id = ?1 AND period_key = ?2",
                     params![task_id, period_key],
@@ -1375,6 +1765,9 @@ impl Database {
                             cmp.completed_at
                         ],
                     )?;
+                    record_sync_upsert_on_conn(tx, device_id, "completion", &cmp.id, &now)?;
+                } else if let Some(old_cmp) = removed_record {
+                    record_sync_tombstone_on_conn(tx, device_id, "completion", &old_cmp.id, &now)?;
                 }
                 tx.execute(
                     "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
@@ -1423,9 +1816,10 @@ impl Database {
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let affected_note_id = action.affected_note_id();
         let now = Utc::now().to_rfc3339();
+        let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
-        let window_actions = Self::apply_action_in_tx(&tx, &action, is_undo)?;
+        let window_actions = Self::apply_action_in_tx(&tx, &device_id, &action, is_undo)?;
         tx.execute("DELETE FROM undo_history WHERE id = ?1", params![entry_id])?;
         tx.execute(
             "INSERT INTO undo_history (stack, label, action_json, created_at)
@@ -1487,8 +1881,11 @@ impl Database {
     }
 
     pub fn import_backup(&mut self, backup: BackupSnapshot) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let device_id = self.device_id.clone();
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM undo_history", [])?;
+        tx.execute("DELETE FROM sync_metadata", [])?;
         tx.execute("DELETE FROM task_completions", [])?;
         tx.execute("DELETE FROM tasks", [])?;
         tx.execute("DELETE FROM notes", [])?;
@@ -1520,6 +1917,7 @@ impl Database {
                     note.updated_at
                 ],
             )?;
+            record_sync_upsert_on_conn(&tx, &device_id, "note", &note.id, &now)?;
         }
 
         for task in &backup.tasks {
@@ -1536,6 +1934,7 @@ impl Database {
                     task.created_at
                 ],
             )?;
+            record_sync_upsert_on_conn(&tx, &device_id, "task", &task.id, &now)?;
         }
 
         for cmp in &backup.completions {
@@ -1553,6 +1952,7 @@ impl Database {
                     cmp.completed_at
                 ],
             )?;
+            record_sync_upsert_on_conn(&tx, &device_id, "completion", &cmp.id, &now)?;
         }
 
         let prefs_str =
