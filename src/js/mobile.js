@@ -2,7 +2,14 @@
  * Smart Sticky Notes — Touch-First Android Mobile Controller (Vanilla JavaScript).
  * Shares the Tauri 2 Rust + SQLite backend and recurrence engine with Linux Desktop.
  */
-import { api, DEFAULT_PREFERENCES, onAppEvent } from './api.js';
+import {
+  api,
+  DEFAULT_PREFERENCES,
+  exitMobileApp,
+  onAppEvent,
+  registerAndroidBackHandler,
+} from './api.js';
+import { createMobileBackController, EXIT_TOAST_MESSAGE } from './mobile-back-nav.js';
 import {
   getPeriodKey,
   getRecentPeriods,
@@ -108,6 +115,7 @@ const toastEl = document.getElementById('mobile-toast');
 const importInput = document.getElementById('mobile-import-input');
 
 let toastTimer = null;
+let activeToastMessage = '';
 let historyActionInFlight = false;
 let titleSaveTimer = null;
 let contentSaveTimer = null;
@@ -124,12 +132,24 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function showToast(msg) {
+function showToast(msg, durationMs = 2500) {
   if (!toastEl) return;
+  activeToastMessage = msg;
   toastEl.textContent = msg;
   toastEl.classList.add('visible');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove('visible'), 2500);
+  toastTimer = setTimeout(() => {
+    toastEl.classList.remove('visible');
+    activeToastMessage = '';
+  }, durationMs);
+}
+
+function hideToastIfMatching(msg) {
+  if (!toastEl || activeToastMessage !== msg) return;
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  toastEl.classList.remove('visible');
+  activeToastMessage = '';
 }
 
 function applyTheme() {
@@ -217,7 +237,7 @@ function clearPendingTimers() {
   contentSaveTimer = null;
 }
 
-async function flushPendingEdits() {
+async function flushPendingEdits({ commitDraftNewTask = false } = {}) {
   clearPendingTimers();
   const noteId = pendingEditorNoteId || state.openNoteId;
   if (!noteId) {
@@ -234,11 +254,27 @@ async function flushPendingEdits() {
     return;
   }
 
+  // Also capture any live unsaved DOM input values if the editor is currently mounted.
+  const editorMounted = state.openNoteId === noteId && Boolean(mainEl);
+  let effectiveTitleDraft = pendingTitleDraft;
+  let effectiveContentDraft = pendingContentDraft;
+
+  if (editorMounted) {
+    const titleEl = mainEl.querySelector('#editor-title-input');
+    if (effectiveTitleDraft === null && titleEl && titleEl.value !== (current.title || '')) {
+      effectiveTitleDraft = titleEl.value;
+    }
+    const contentEl = mainEl.querySelector('#editor-textarea');
+    if (effectiveContentDraft === null && contentEl && contentEl.value !== (current.content || '')) {
+      effectiveContentDraft = contentEl.value;
+    }
+  }
+
   const patch = { id: noteId };
   let hasChanges = false;
 
-  if (pendingTitleDraft !== null) {
-    const nextTitle = pendingTitleDraft.trim() || 'Untitled Note';
+  if (effectiveTitleDraft !== null) {
+    const nextTitle = effectiveTitleDraft.trim() || 'Untitled Note';
     if (nextTitle !== current.title) {
       patch.title = nextTitle;
       hasChanges = true;
@@ -246,9 +282,9 @@ async function flushPendingEdits() {
     pendingTitleDraft = null;
   }
 
-  if (pendingContentDraft !== null) {
-    if (pendingContentDraft !== (current.content || '')) {
-      patch.content = pendingContentDraft;
+  if (effectiveContentDraft !== null) {
+    if (effectiveContentDraft !== (current.content || '')) {
+      patch.content = effectiveContentDraft;
       hasChanges = true;
     }
     pendingContentDraft = null;
@@ -256,8 +292,51 @@ async function flushPendingEdits() {
 
   pendingEditorNoteId = null;
 
+  let persistedAny = false;
+
   if (hasChanges) {
     await api.updateNote(patch);
+    persistedAny = true;
+  }
+
+  // Preserve inline checklist item edits if an item edit form is open when leaving the editor.
+  if (editorMounted && current.kind === 'checklist' && state.editingTaskId) {
+    const editForm = mainEl.querySelector('[data-edit-task-form]');
+    if (editForm) {
+      const taskId = editForm.getAttribute('data-edit-task-form') || state.editingTaskId;
+      const titleVal = editForm.querySelector('input[name="title"]')?.value?.trim() || '';
+      const detailsVal = editForm.querySelector('input[name="details"]')?.value?.trim() || '';
+      const existingTask = state.tasks.find((t) => t.id === taskId);
+      if (
+        existingTask &&
+        titleVal &&
+        (titleVal !== existingTask.title || detailsVal !== (existingTask.details || ''))
+      ) {
+        await api.updateTask({ id: taskId, title: titleVal, details: detailsVal });
+        persistedAny = true;
+      }
+    }
+  }
+
+  // When leaving a checklist editor, also preserve any non-empty item typed in the quick-add box.
+  if (commitDraftNewTask && editorMounted && current.kind === 'checklist') {
+    const newTaskInput = mainEl.querySelector('#editor-new-task-input');
+    const newTaskDetails = mainEl.querySelector('#editor-new-task-details');
+    const draftTitle = newTaskInput ? newTaskInput.value.trim() : '';
+    const draftDetails = newTaskDetails ? newTaskDetails.value.trim() : '';
+    if (draftTitle) {
+      await api.createTask({
+        noteId,
+        title: draftTitle,
+        details: draftDetails,
+      });
+      if (newTaskInput) newTaskInput.value = '';
+      if (newTaskDetails) newTaskDetails.value = '';
+      persistedAny = true;
+    }
+  }
+
+  if (persistedAny) {
     await refreshData({ preserveEditorInputs: true });
     await refreshHistoryStatus();
   }
@@ -381,7 +460,8 @@ async function performRedo() {
 }
 
 async function openEditor(noteId) {
-  await flushPendingEdits();
+  backController.notifyLeftHome();
+  await flushPendingEdits({ commitDraftNewTask: true });
   state.openNoteId = noteId;
   state.editorTaskFilter = 'all';
   state.editingTaskId = null;
@@ -391,11 +471,18 @@ async function openEditor(noteId) {
 }
 
 async function closeEditor() {
-  await flushPendingEdits();
+  const openNote = state.openNoteId
+    ? state.notes.find((n) => n.id === state.openNoteId) || { id: state.openNoteId, kind: null }
+    : null;
+  await flushPendingEdits({ commitDraftNewTask: true });
+  const targetTab = openNote ? backController.prepareEditorReturn(openNote) : state.activeTab;
   state.openNoteId = null;
   state.editingTaskId = null;
   state.showColorDrawer = false;
   state.showAddDetails = false;
+  if (targetTab === 'settings') {
+    await refreshMeta();
+  }
   render();
 }
 
@@ -1085,7 +1172,8 @@ function renderEditorScreen(note) {
   });
 
   // Top action strip
-  mainEl.querySelector('#btn-editor-color')?.addEventListener('click', () => {
+  mainEl.querySelector('#btn-editor-color')?.addEventListener('click', async () => {
+    await flushPendingEdits();
     state.showColorDrawer = !state.showColorDrawer;
     render();
   });
@@ -1763,6 +1851,7 @@ function syncCreateSheetUi() {
 }
 
 function openCreateSheet(kind) {
+  backController.notifyLeftHome();
   state.sheetKind = kind;
   state.sheetRecurrence =
     state.activeTab === 'checklists' && state.checklistsFilter === 'regular'
@@ -1878,9 +1967,21 @@ undoBtn?.addEventListener('click', performUndo);
 redoBtn?.addEventListener('click', performRedo);
 
 syncTriggerBtn?.addEventListener('click', async () => {
-  await flushPendingEdits();
+  const openNote = state.openNoteId
+    ? state.notes.find((n) => n.id === state.openNoteId) || null
+    : null;
+  const fromTab =
+    openNote?.kind === 'checklist'
+      ? 'checklists'
+      : openNote?.kind === 'text'
+        ? 'notes'
+        : state.activeTab;
+  await flushPendingEdits({ commitDraftNewTask: true });
   state.openNoteId = null;
-  state.activeTab = 'settings';
+  state.editingTaskId = null;
+  state.showColorDrawer = false;
+  state.showAddDetails = false;
+  backController.recordTabNavigation('settings', { fromTab });
   await refreshMeta();
   render();
   setTimeout(() => {
@@ -1897,9 +1998,12 @@ document.querySelectorAll('#mobile-nav .nav-tab').forEach((btn) => {
   btn.addEventListener('click', async () => {
     const targetTab = btn.getAttribute('data-tab');
     if (!targetTab) return;
-    await flushPendingEdits();
+    await flushPendingEdits({ commitDraftNewTask: true });
     state.openNoteId = null;
-    state.activeTab = targetTab;
+    state.editingTaskId = null;
+    state.showColorDrawer = false;
+    state.showAddDetails = false;
+    backController.recordTabNavigation(targetTab);
     if (targetTab === 'settings') {
       await refreshMeta();
     }
@@ -2128,6 +2232,7 @@ function startPairPolling() {
 }
 
 async function openMobilePairSheet() {
+  backController.notifyLeftHome();
   pairState.step = 'input';
   pairState.error = null;
   pairState.code = '';
@@ -2278,6 +2383,7 @@ function renderMobileWizardSheet() {
 }
 
 function openInitialSyncWizard(peerDeviceId, peerName) {
+  backController.notifyLeftHome();
   wizardState.peerDeviceId = peerDeviceId;
   wizardState.peerName = peerName || 'Computer';
   wizardState.step = 'choose';
@@ -2431,23 +2537,119 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// Handle browser/Android back gesture when inside editor or sheet
+// ============================================================================
+// Android System Back Navigation & Double-Press-to-Exit Controller
+// ============================================================================
+function getActiveMobileOverlay() {
+  if (wizardSheet && !wizardSheet.classList.contains('hidden')) return 'wizard';
+  if (pairSheet && !pairSheet.classList.contains('hidden')) return 'pair';
+  if (createSheet && !createSheet.classList.contains('hidden')) return 'create';
+  if (state.openNoteId && state.showColorDrawer) return 'color_drawer';
+  return null;
+}
+
+async function closeMobileOverlay(overlay) {
+  if (overlay === 'wizard') {
+    if (wizardState.loading) {
+      showToast('Please wait for synchronization to finish.', 2000);
+      return false;
+    }
+    await closeInitialSyncWizard(true);
+    return true;
+  }
+  if (overlay === 'pair') {
+    closeMobilePairSheet();
+    return true;
+  }
+  if (overlay === 'create') {
+    closeCreateSheet();
+    return true;
+  }
+  if (overlay === 'color_drawer') {
+    await flushPendingEdits();
+    state.showColorDrawer = false;
+    render();
+    return true;
+  }
+  return false;
+}
+
+const backController = createMobileBackController({
+  getActiveTab: () => state.activeTab,
+  setActiveTab: (tab) => {
+    state.activeTab = tab;
+  },
+  getOpenNote: () =>
+    state.openNoteId
+      ? state.notes.find((n) => n.id === state.openNoteId) || { id: state.openNoteId, kind: null }
+      : null,
+  getActiveOverlay: getActiveMobileOverlay,
+  closeOverlay: closeMobileOverlay,
+  closeEditorAndReturn: async (targetTab, _openNote, commitReturnTab) => {
+    await flushPendingEdits({ commitDraftNewTask: true });
+    if (typeof commitReturnTab === 'function') {
+      commitReturnTab();
+    }
+    state.openNoteId = null;
+    state.editingTaskId = null;
+    state.showColorDrawer = false;
+    state.showAddDetails = false;
+    if (targetTab === 'settings') {
+      await refreshMeta();
+    }
+    render();
+  },
+  onTabNavigated: async (targetTab) => {
+    if (targetTab === 'settings') {
+      await refreshMeta();
+    }
+    render();
+  },
+  showExitToast: (message, durationMs) => showToast(message, durationMs),
+  hideExitToast: () => hideToastIfMatching(EXIT_TOAST_MESSAGE),
+  exitApp: async () => {
+    await flushPendingEdits({ commitDraftNewTask: true });
+    await exitMobileApp();
+  },
+});
+
+let androidBackInitialized = false;
+let unregisterAndroidBack = null;
+
+async function setupAndroidBackNavigation() {
+  if (androidBackInitialized) return;
+  androidBackInitialized = true;
+  try {
+    unregisterAndroidBack = await registerAndroidBackHandler(() => {
+      void backController.handleBackPress({ allowExit: true });
+    });
+  } catch (err) {
+    androidBackInitialized = false;
+    console.warn('[mobile] failed to register native Android back handler:', err);
+  }
+}
+
+window.addEventListener('pagehide', () => {
+  backController.dispose();
+  if (typeof unregisterAndroidBack === 'function') {
+    const cleanup = unregisterAndroidBack;
+    unregisterAndroidBack = null;
+    androidBackInitialized = false;
+    void cleanup();
+  }
+});
+
+// External hardware keyboard Escape support (closes overlays, editors, and secondary screens)
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (!createSheet?.classList.contains('hidden')) {
-    closeCreateSheet();
-  } else if (!wizardSheet?.classList.contains('hidden')) {
-    closeInitialSyncWizard(true);
-  } else if (!pairSheet?.classList.contains('hidden')) {
-    closeMobilePairSheet();
-  } else if (state.openNoteId) {
-    closeEditor();
-  }
+  e.preventDefault();
+  void backController.handleBackPress({ allowExit: false });
 });
 
 // Initialize Mobile App
 (async function init() {
   setupViewportKeyboardHandling();
+  await setupAndroidBackNavigation();
   await refreshMeta();
   await refreshData();
   await refreshHistoryStatus();

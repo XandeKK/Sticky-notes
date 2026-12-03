@@ -2,12 +2,79 @@
  * Tauri 2 Native IPC Client (Vanilla JavaScript).
  * Communicates with the Rust + SQLite backend and native Linux Window Manager.
  */
+import { exit as exitTauriApp, onBackButtonPress } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 export function isNativeTauri() {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
+}
+
+let activeAndroidBackListener = null;
+
+/**
+ * Registers a single native Android hardware/gesture Back button interceptor
+ * via Tauri 2's built-in `onBackButtonPress` (`OnBackPressedDispatcher`).
+ *
+ * Replaces any previously registered listener to prevent duplicate handlers.
+ * No-ops safely on Linux/macOS/Windows desktop and non-Tauri browser previews.
+ */
+export async function registerAndroidBackHandler(handler) {
+  if (!isNativeTauri() || typeof handler !== 'function') {
+    return () => {};
+  }
+
+  let platformInfo = null;
+  try {
+    platformInfo = await invoke('get_platform_info');
+  } catch {
+    platformInfo = null;
+  }
+
+  if (!platformInfo || platformInfo.platform !== 'android') {
+    return () => {};
+  }
+
+  if (activeAndroidBackListener) {
+    const previous = activeAndroidBackListener;
+    activeAndroidBackListener = null;
+    try {
+      await previous.unregister();
+    } catch {
+      // Ignore cleanup errors for stale listener
+    }
+  }
+
+  const listener = await onBackButtonPress((payload) => {
+    handler(payload || { canGoBack: false });
+  });
+  activeAndroidBackListener = listener;
+
+  let unregistered = false;
+  return async () => {
+    if (unregistered) return;
+    unregistered = true;
+    if (activeAndroidBackListener === listener) {
+      activeAndroidBackListener = null;
+    }
+    try {
+      await listener.unregister();
+    } catch {
+      // Ignore unregister errors during teardown
+    }
+  };
+}
+
+/**
+ * Exits the Android application cleanly via Tauri 2's native `plugin:app|exit`
+ * (which calls Android `activity.finish()` with the standard system transition).
+ * Never falls back to browser `window.close()`.
+ */
+export async function exitMobileApp() {
+  if (!isNativeTauri()) return false;
+  await exitTauriApp(0);
+  return true;
 }
 
 export async function startNativeWindowDrag() {

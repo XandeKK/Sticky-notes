@@ -15,6 +15,7 @@
     "tauri:android:build:apk": "tauri android build --apk",
     "clean": "rm -rf dist",
     "test:sync": "node --test tests/sync.test.mjs",
+    "test:mobile-nav": "node --test tests/mobile-back-nav.test.mjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
