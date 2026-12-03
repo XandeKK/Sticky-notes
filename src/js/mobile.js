@@ -9,6 +9,17 @@ import {
   getResetCountdown,
   WEEKDAY_NAMES,
 } from './recurrence.js';
+import {
+  formatSyncTimestamp,
+  parsePairingQrPayload,
+  renderInitialWizardHtml,
+  renderPeersListHtml,
+  renderPersistedConflictsHtml,
+  renderSyncBackupsHtml,
+  renderSyncHistoryHtml,
+  shortMobileSyncLabel,
+  syncStatusTone,
+} from './sync-ui.js';
 
 const COLOR_OPTIONS = [
   { id: 'paper', label: 'Paper' },
@@ -49,6 +60,10 @@ const state = {
   preferences: { ...DEFAULT_PREFERENCES },
   systemInfo: null,
   syncStatus: null,
+  syncPeers: [],
+  syncHistory: [],
+  syncBackups: [],
+  syncConflicts: [],
   historyStatus: {
     canUndo: false,
     canRedo: false,
@@ -86,6 +101,9 @@ const navBar = document.getElementById('mobile-nav');
 const createSheet = document.getElementById('mobile-create-sheet');
 const createForm = document.getElementById('mobile-create-form');
 const pairSheet = document.getElementById('mobile-pair-sheet');
+const pairBody = document.getElementById('mobile-pair-body');
+const wizardSheet = document.getElementById('mobile-wizard-sheet');
+const wizardBody = document.getElementById('mobile-wizard-body');
 const toastEl = document.getElementById('mobile-toast');
 const importInput = document.getElementById('mobile-import-input');
 
@@ -186,13 +204,10 @@ function syncHistoryButtons() {
 function syncHeaderSyncIndicator() {
   const s = state.syncStatus;
   if (!syncLabelEl || !syncTriggerBtn) return;
-  if (!s || !s.protocolImplemented) {
-    syncLabelEl.textContent = 'Local';
-    syncTriggerBtn.title = 'Local SQLite storage — tap to inspect LAN sync readiness';
-    syncTriggerBtn.setAttribute('aria-label', 'Synchronization status: Local only');
-    return;
-  }
-  syncLabelEl.textContent = s.connectionStatus || 'Local';
+  syncLabelEl.textContent = shortMobileSyncLabel(s);
+  const label = s?.stateLabel || 'Disconnected';
+  syncTriggerBtn.title = `Sync status: ${label} — tap to open sync settings`;
+  syncTriggerBtn.setAttribute('aria-label', `Synchronization status: ${label}`);
 }
 
 function clearPendingTimers() {
@@ -262,9 +277,20 @@ async function refreshHistoryStatus() {
 
 async function refreshMeta() {
   try {
-    const [sys, sync] = await Promise.all([api.getSystemInfo(), api.getSyncStatus()]);
+    const [sys, sync, peers, history, backups, conflicts] = await Promise.all([
+      api.getSystemInfo(),
+      api.getSyncStatus(),
+      api.getSyncPeers().catch(() => []),
+      api.getSyncHistory(25).catch(() => []),
+      api.getSyncBackups().catch(() => []),
+      api.getSyncConflicts().catch(() => []),
+    ]);
     state.systemInfo = sys;
     state.syncStatus = sync;
+    state.syncPeers = Array.isArray(peers) ? peers : [];
+    state.syncHistory = Array.isArray(history) ? history : [];
+    state.syncBackups = Array.isArray(backups) ? backups : [];
+    state.syncConflicts = Array.isArray(conflicts) ? conflicts : [];
     syncHeaderSyncIndicator();
   } catch (err) {
     console.warn('[mobile] failed to refresh platform/sync metadata:', err);
@@ -1280,20 +1306,31 @@ function renderSettingsTab() {
     dbPath: 'Android private app storage (notes.db)',
   };
   const sync = state.syncStatus || {
-    protocolImplemented: false,
-    stateLabel: 'Local only (LAN sync protocol pending)',
+    protocolImplemented: true,
+    state: 'disconnected',
+    stateLabel: 'Disconnected',
     connectionStatus: 'Not paired',
     deviceId: 'Initializing...',
     deviceName: 'Android Device',
     platform: 'android',
     role: 'client',
+    pairedPeerName: null,
+    initialSyncCompleted: false,
+    autoSyncEnabled: true,
     lastSyncAt: null,
     trackedEntities: 0,
     tombstoneCount: 0,
     latestChangeSeq: 0,
+    pendingChanges: 0,
+    conflictCount: 0,
+    progressMessage: null,
+    lastError: null,
   };
   const archivedNotes = state.notes.filter((n) => n.archived);
-  const roleLabel = sync.role === 'server' ? 'Server (Desktop Host)' : 'Client (Mobile)';
+  const activePeers = (state.syncPeers || []).filter((peer) => !peer.revokedAt);
+  const pendingInitialPeer = activePeers.find((peer) => !peer.initialSyncCompleted);
+  const readyPeer = activePeers.find((peer) => peer.initialSyncCompleted);
+  const tone = syncStatusTone(sync.state);
 
   mainEl.innerHTML = `
     <div class="m-section-title">Appearance & Checklists</div>
@@ -1342,22 +1379,24 @@ function renderSettingsTab() {
     <div class="m-section-title" id="sync-settings-section">Synchronization (Linux ↔ Android LAN)</div>
     <section class="m-group">
       <div class="m-setting-row stacked">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <span class="m-setting-label">Status</span>
+          <span class="sync-status-pill ${tone}">${escapeHtml(sync.stateLabel || 'Disconnected')}</span>
+        </div>
+        ${sync.progressMessage ? `<div class="sync-alert info">${escapeHtml(sync.progressMessage)}</div>` : ''}
+        ${sync.lastError ? `<div class="sync-alert error">${escapeHtml(sync.lastError)}</div>` : ''}
         <div class="m-sync-kv">
           <div class="m-sync-kv-line">
-            <span>Status</span>
-            <strong>${escapeHtml(sync.stateLabel)}</strong>
-          </div>
-          <div class="m-sync-kv-line">
-            <span>Connection</span>
-            <strong>${escapeHtml(sync.connectionStatus)}</strong>
+            <span>Connected Computer</span>
+            <strong>${escapeHtml(sync.pairedPeerName || 'Not paired')}</strong>
           </div>
           <div class="m-sync-kv-line">
             <span>Last Sync</span>
-            <strong>${escapeHtml(sync.lastSyncAt || 'Never')}</strong>
+            <strong>${escapeHtml(formatSyncTimestamp(sync.lastSyncAt))}</strong>
           </div>
           <div class="m-sync-kv-line">
-            <span>Device Role</span>
-            <strong>${escapeHtml(roleLabel)}</strong>
+            <span>Pending Local Changes</span>
+            <strong class="tabular">${sync.pendingChanges || 0}</strong>
           </div>
           <div class="m-sync-kv-line">
             <span>Device ID</span>
@@ -1370,10 +1409,18 @@ function renderSettingsTab() {
         </div>
       </div>
 
+      <div class="m-setting-row">
+        <div class="m-setting-text">
+          <div class="m-setting-label">Automatic LAN Sync</div>
+          <div class="m-setting-hint">Sync changes automatically when on the same local Wi-Fi</div>
+        </div>
+        <input id="m-pref-auto-sync" class="m-switch" type="checkbox" ${sync.autoSyncEnabled !== false ? 'checked' : ''} />
+      </div>
+
       <div class="m-setting-row stacked">
         <div class="m-setting-text">
           <div class="m-setting-label">Device Name</div>
-          <div class="m-setting-hint">Shown to your Linux desktop when LAN pairing is enabled</div>
+          <div class="m-setting-hint">Displayed on your Linux computer during pairing</div>
         </div>
         <form id="m-device-name-form" class="m-device-row">
           <input
@@ -1391,22 +1438,44 @@ function renderSettingsTab() {
       <div class="m-setting-row stacked">
         <div class="m-btn-row">
           <button id="m-btn-pair-device" type="button" class="m-btn m-btn-secondary" style="flex: 1;">
-            Pair Device
+            Pair Computer
           </button>
-          <button
-            id="m-btn-sync-now"
-            type="button"
-            class="m-btn m-btn-primary"
-            style="flex: 1;"
-            ${sync.protocolImplemented ? '' : 'disabled'}
-            title="${sync.protocolImplemented ? 'Synchronize with paired device' : 'Disabled until LAN sync transport is implemented'}"
-          >
-            Sync Now
-          </button>
+          ${
+            pendingInitialPeer
+              ? `<button id="m-btn-start-initial-sync" type="button" class="m-btn m-btn-primary" style="flex: 1;" data-open-initial-wizard="${escapeHtml(pendingInitialPeer.peerDeviceId)}" data-peer-name="${escapeHtml(pendingInitialPeer.peerName)}">Initial Sync Setup</button>`
+              : `<button id="m-btn-sync-now" type="button" class="m-btn m-btn-primary" style="flex: 1;" ${readyPeer ? '' : 'disabled'}>Sync Now</button>`
+          }
         </div>
         <div class="m-setting-hint">
-          Sync metadata (UUIDs, monotonic versions, tombstones, and change cursors) is active in local SQLite. Manual Sync remains disabled until Phase 2 LAN transport is implemented.
+          ${
+            pendingInitialPeer
+              ? `Paired with ${escapeHtml(pendingInitialPeer.peerName)}. Tap Initial Sync Setup to choose Use Computer Data, Use Phone Data, or Merge Both.`
+              : readyPeer
+                ? `Bidirectional LAN sync active with ${escapeHtml(readyPeer.peerName)}. Works completely offline on your local Wi-Fi.`
+                : 'Connect to your Linux desktop on the same Wi-Fi/LAN with QR or a 6-digit pairing code.'
+          }
         </div>
+      </div>
+
+      ${
+        state.syncConflicts.length > 0
+          ? `<div class="m-setting-row stacked">${renderPersistedConflictsHtml(state.syncConflicts, { isMobile: true })}</div>`
+          : ''
+      }
+
+      <div class="m-setting-row stacked">
+        <div class="m-setting-label">Paired Devices (${activePeers.length})</div>
+        ${renderPeersListHtml(state.syncPeers, { isMobile: true })}
+      </div>
+
+      <div class="m-setting-row stacked">
+        <div class="m-setting-label">Synchronization History</div>
+        ${renderSyncHistoryHtml(state.syncHistory)}
+      </div>
+
+      <div class="m-setting-row stacked">
+        <div class="m-setting-label">Recoverable Pre-Sync Backups</div>
+        ${renderSyncBackupsHtml(state.syncBackups, { isMobile: true })}
       </div>
     </section>
 
@@ -1491,8 +1560,95 @@ function renderSettingsTab() {
     }
   });
 
+  mainEl.querySelector('#m-pref-auto-sync')?.addEventListener('change', async (e) => {
+    try {
+      state.syncStatus = await api.setAutoSyncEnabled(e.target.checked);
+      syncHeaderSyncIndicator();
+      showToast(e.target.checked ? 'Automatic LAN sync enabled.' : 'Automatic LAN sync paused.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update auto-sync.');
+    }
+  });
+
   mainEl.querySelector('#m-btn-pair-device')?.addEventListener('click', () => {
-    pairSheet?.classList.remove('hidden');
+    openMobilePairSheet();
+  });
+
+  mainEl.querySelector('#m-btn-sync-now')?.addEventListener('click', async () => {
+    try {
+      const res = await api.triggerSyncNow();
+      await refreshData();
+      await refreshMeta();
+      render();
+      const summary = `+${res.pulledAdded} / ~${res.pulledUpdated} / -${res.pulledDeleted} pulled, ${res.pushedCount} pushed`;
+      showToast(
+        res.conflictsDetected > 0
+          ? `Synced with ${res.conflictsDetected} conflict(s) to resolve.`
+          : `Synced (${summary}).`
+      );
+    } catch (err) {
+      await refreshMeta();
+      render();
+      showToast(err instanceof Error ? err.message : 'Synchronization failed.');
+    }
+  });
+
+  mainEl.querySelectorAll('[data-open-initial-wizard]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const peerId = btn.getAttribute('data-open-initial-wizard');
+      const peerName = btn.getAttribute('data-peer-name') || 'Linux Desktop';
+      if (peerId) openInitialSyncWizard(peerId, peerName);
+    });
+  });
+
+  mainEl.querySelectorAll('[data-revoke-peer]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const peerId = btn.getAttribute('data-revoke-peer');
+      if (!peerId) return;
+      try {
+        await api.revokeSyncPeer(peerId);
+        await refreshMeta();
+        render();
+        showToast('Device pairing revoked.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to revoke pairing.');
+      }
+    });
+  });
+
+  mainEl.querySelectorAll('[data-resolve-conflict]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const conflictId = btn.getAttribute('data-resolve-conflict');
+      const choice = btn.getAttribute('data-resolve-choice');
+      if (!conflictId || !choice) return;
+      try {
+        await api.resolveSyncConflict(conflictId, choice, null);
+        await refreshData();
+        await refreshMeta();
+        render();
+        showToast('Conflict resolved.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to resolve conflict.');
+      }
+    });
+  });
+
+  mainEl.querySelectorAll('[data-restore-backup]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const backupId = btn.getAttribute('data-restore-backup');
+      if (!backupId) return;
+      try {
+        await api.restoreSyncBackup(backupId);
+        state.openNoteId = null;
+        await refreshData();
+        await refreshHistoryStatus();
+        await refreshMeta();
+        render();
+        showToast('Pre-sync backup restored.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Backup restore failed.');
+      }
+    });
   });
 
   mainEl.querySelectorAll('[data-restore-note]').forEach((btn) => {
@@ -1708,14 +1864,407 @@ createSheet?.addEventListener('click', (e) => {
   if (e.target === createSheet) closeCreateSheet();
 });
 
-document.getElementById('pair-sheet-close')?.addEventListener('click', () => {
+// ============================================================================
+// Mobile LAN Pairing Sheet (mDNS Discovery + Manual IP/Port + QR Paste + Poll)
+// ============================================================================
+const pairState = {
+  step: 'input', // input | waiting
+  scanning: false,
+  discovered: [],
+  host: '',
+  port: '45821',
+  code: '',
+  sessionId: null,
+  serverName: '',
+  error: null,
+  pollTimer: null,
+};
+
+function stopPairPolling() {
+  if (pairState.pollTimer) {
+    clearInterval(pairState.pollTimer);
+    pairState.pollTimer = null;
+  }
+}
+
+function closeMobilePairSheet() {
+  stopPairPolling();
   pairSheet?.classList.add('hidden');
-});
-document.getElementById('pair-sheet-ok')?.addEventListener('click', () => {
-  pairSheet?.classList.add('hidden');
-});
+}
+
+function renderMobilePairSheet() {
+  if (!pairBody) return;
+
+  if (pairState.step === 'waiting') {
+    pairBody.innerHTML = `
+      <div class="sync-wizard-loading">
+        <div class="sync-wizard-step-title">Waiting for authorization</div>
+        <div class="sync-muted-note">
+          Click <strong>Authorize Device</strong> on <strong>${escapeHtml(pairState.serverName || pairState.host)}</strong> to complete secure pairing.
+        </div>
+      </div>
+      ${pairState.error ? `<div class="sync-alert error">${escapeHtml(pairState.error)}</div>` : ''}
+      <div class="sheet-actions">
+        <button id="m-pair-back-btn" type="button" class="m-btn m-btn-secondary">Cancel</button>
+      </div>
+    `;
+    pairBody.querySelector('#m-pair-back-btn')?.addEventListener('click', () => {
+      stopPairPolling();
+      pairState.step = 'input';
+      renderMobilePairSheet();
+    });
+    return;
+  }
+
+  pairBody.innerHTML = `
+    <div class="sync-muted-note">
+      Open <strong>Settings → Synchronization → Pair New Device</strong> on your Linux computer, then scan the local network or enter the IP address and 6-digit code.
+    </div>
+
+    ${pairState.error ? `<div class="sync-alert error">${escapeHtml(pairState.error)}</div>` : ''}
+
+    <div class="field">
+      <div style="display: flex; justify-content: space-between; align-items: center;">
+        <label>Discovered Computers (LAN / mDNS)</label>
+        <button id="m-btn-scan-lan" type="button" class="m-btn m-btn-secondary" style="min-height: 34px; padding: 0 11px; font-size: 12.5px;" ${pairState.scanning ? 'disabled' : ''}>
+          ${pairState.scanning ? 'Scanning...' : 'Scan LAN'}
+        </button>
+      </div>
+      ${
+        pairState.discovered.length > 0
+          ? `<div class="sync-discovered-list">
+              ${pairState.discovered
+                .map(
+                  (d) => `
+                <button type="button" class="sync-discovered-item ${pairState.host === d.host ? 'selected' : ''}" data-pick-peer-host="${escapeHtml(d.host)}" data-pick-peer-port="${d.port}">
+                  <div>
+                    <div style="font-size: 13.5px; font-weight: 600;">${escapeHtml(d.deviceName)}</div>
+                    <div class="sync-item-meta tabular">${escapeHtml(d.host)}:${d.port}</div>
+                  </div>
+                  <span style="font-size: 12px; color: var(--accent); font-weight: 600;">Select</span>
+                </button>
+              `
+                )
+                .join('')}
+            </div>`
+          : `<div class="sync-muted-note">${pairState.scanning ? 'Searching local Wi-Fi...' : 'No computers auto-discovered yet. Tap Scan LAN or enter the IP address manually below.'}</div>`
+      }
+    </div>
+
+    <div class="field">
+      <label for="m-pair-qr-paste">Paste QR Payload (optional)</label>
+      <input id="m-pair-qr-paste" class="m-input" type="text" placeholder="Paste JSON or smartstickynotes://pair?..." autocomplete="off" />
+    </div>
+
+    <form id="m-pair-form" class="sheet-form">
+      <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 8px;">
+        <div class="field">
+          <label for="m-pair-host">Computer LAN IP</label>
+          <input id="m-pair-host" class="m-input" type="text" required value="${escapeHtml(pairState.host)}" placeholder="192.168.1.50" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="m-pair-port">Port</label>
+          <input id="m-pair-port" class="m-input" type="number" required value="${escapeHtml(pairState.port)}" placeholder="45821" />
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="m-pair-code">6-Digit Temporary Pairing Code</label>
+        <input id="m-pair-code" class="m-input" type="text" inputmode="numeric" maxlength="6" required value="${escapeHtml(pairState.code)}" placeholder="123456" autocomplete="off" />
+      </div>
+
+      <div class="sheet-actions">
+        <button id="m-pair-cancel" type="button" class="m-btn m-btn-secondary">Cancel</button>
+        <button type="submit" class="m-btn m-btn-primary">Request Pairing</button>
+      </div>
+    </form>
+  `;
+
+  pairBody.querySelector('#m-btn-scan-lan')?.addEventListener('click', async () => {
+    pairState.scanning = true;
+    pairState.error = null;
+    renderMobilePairSheet();
+    try {
+      const peers = await api.discoverLanPeers();
+      pairState.discovered = Array.isArray(peers) ? peers : [];
+      if (pairState.discovered.length === 1 && !pairState.host) {
+        pairState.host = pairState.discovered[0].host;
+        pairState.port = String(pairState.discovered[0].port || 45821);
+      }
+    } catch {
+      pairState.discovered = [];
+    } finally {
+      pairState.scanning = false;
+      renderMobilePairSheet();
+    }
+  });
+
+  pairBody.querySelectorAll('[data-pick-peer-host]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pairState.host = btn.getAttribute('data-pick-peer-host') || '';
+      pairState.port = btn.getAttribute('data-pick-peer-port') || '45821';
+      renderMobilePairSheet();
+    });
+  });
+
+  pairBody.querySelector('#m-pair-qr-paste')?.addEventListener('input', (e) => {
+    const parsed = parsePairingQrPayload(e.target.value);
+    if (parsed) {
+      pairState.host = parsed.host;
+      pairState.port = String(parsed.port || 45821);
+      pairState.code = parsed.code;
+      pairState.sessionId = parsed.sessionId;
+      pairState.error = null;
+      renderMobilePairSheet();
+      showToast('QR pairing details filled.');
+    }
+  });
+
+  pairBody.querySelector('#m-pair-cancel')?.addEventListener('click', closeMobilePairSheet);
+
+  pairBody.querySelector('#m-pair-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const hostVal = pairBody.querySelector('#m-pair-host')?.value?.trim() || '';
+    const portVal = Number(pairBody.querySelector('#m-pair-port')?.value || 45821);
+    const codeVal = pairBody.querySelector('#m-pair-code')?.value?.trim() || '';
+    pairState.host = hostVal;
+    pairState.port = String(portVal);
+    pairState.code = codeVal;
+    pairState.error = null;
+
+    try {
+      const ack = await api.requestDevicePairing(hostVal, portVal, codeVal, pairState.sessionId);
+      pairState.serverName = ack.serverDeviceName || hostVal;
+      pairState.step = 'waiting';
+      renderMobilePairSheet();
+      startPairPolling();
+    } catch (err) {
+      pairState.error = err instanceof Error ? err.message : String(err);
+      renderMobilePairSheet();
+    }
+  });
+}
+
+function startPairPolling() {
+  stopPairPolling();
+  pairState.pollTimer = setInterval(async () => {
+    try {
+      const res = await api.pollPairingStatus();
+      if (res.status === 'approved') {
+        stopPairPolling();
+        closeMobilePairSheet();
+        await refreshMeta();
+        render();
+        showToast(`Paired with ${res.peerName || 'Computer'}!`);
+        if (res.peerDeviceId) {
+          openInitialSyncWizard(res.peerDeviceId, res.peerName || 'Computer');
+        }
+      } else if (res.status === 'rejected' || res.status === 'expired') {
+        stopPairPolling();
+        pairState.step = 'input';
+        pairState.error =
+          res.status === 'rejected'
+            ? 'Pairing request was rejected on the computer.'
+            : 'Pairing session expired. Generate a new code on the computer.';
+        renderMobilePairSheet();
+        await refreshMeta();
+      }
+    } catch (err) {
+      stopPairPolling();
+      pairState.step = 'input';
+      pairState.error = err instanceof Error ? err.message : 'Lost connection while waiting for approval.';
+      renderMobilePairSheet();
+    }
+  }, 1200);
+}
+
+async function openMobilePairSheet() {
+  pairState.step = 'input';
+  pairState.error = null;
+  pairState.code = '';
+  pairState.sessionId = null;
+  pairSheet?.classList.remove('hidden');
+  renderMobilePairSheet();
+  // Auto-trigger a quick non-blocking mDNS scan on open
+  pairState.scanning = true;
+  renderMobilePairSheet();
+  try {
+    const peers = await api.discoverLanPeers();
+    pairState.discovered = Array.isArray(peers) ? peers : [];
+    if (pairState.discovered.length === 1 && !pairState.host) {
+      pairState.host = pairState.discovered[0].host;
+      pairState.port = String(pairState.discovered[0].port || 45821);
+    }
+  } catch {
+    pairState.discovered = [];
+  } finally {
+    pairState.scanning = false;
+    if (!pairSheet?.classList.contains('hidden') && pairState.step === 'input') {
+      renderMobilePairSheet();
+    }
+  }
+}
+
+// ============================================================================
+// Mobile Initial Synchronization Wizard (Option A / B / C -> Preview -> Confirm)
+// ============================================================================
+const wizardState = {
+  peerDeviceId: null,
+  peerName: 'Computer',
+  step: 'choose', // choose | preview
+  strategy: 'merge_both',
+  preview: null,
+  resolutions: {}, // conflictId -> { choice, manual }
+  loading: false,
+  loadingMessage: '',
+  error: null,
+};
+
+function renderMobileWizardSheet() {
+  if (!wizardBody) return;
+  wizardBody.innerHTML = renderInitialWizardHtml(wizardState, { isMobile: true });
+
+  // Strategy radio selection
+  wizardBody.querySelectorAll('input[name="initial-sync-strategy"]').forEach((radio) => {
+    radio.addEventListener('change', (e) => {
+      wizardState.strategy = e.target.value;
+      wizardState.error = null;
+      renderMobileWizardSheet();
+    });
+  });
+
+  // Conflict resolution choice buttons
+  wizardBody.querySelectorAll('[data-conflict-choice]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.getAttribute('data-conflict-target');
+      const choice = btn.getAttribute('data-conflict-choice');
+      if (!cid || !choice) return;
+      const existing = wizardState.resolutions[cid] || {};
+      wizardState.resolutions[cid] = {
+        choice,
+        manual: existing.manual || null,
+      };
+      renderMobileWizardSheet();
+    });
+  });
+
+  // Manual merge field inputs
+  wizardBody.querySelectorAll('[data-manual-field]').forEach((input) => {
+    const handler = (e) => {
+      const cid = input.getAttribute('data-conflict-target');
+      const field = input.getAttribute('data-manual-field');
+      if (!cid || !field) return;
+      const entry = wizardState.resolutions[cid] || { choice: 'manual_merge', manual: {} };
+      entry.manual = entry.manual || {};
+      entry.manual[field] = input.type === 'checkbox' ? e.target.checked : e.target.value;
+      wizardState.resolutions[cid] = entry;
+    };
+    input.addEventListener('input', handler);
+    input.addEventListener('change', handler);
+  });
+
+  // Wizard actions
+  wizardBody.querySelectorAll('[data-wizard-action]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const action = btn.getAttribute('data-wizard-action');
+      if (action === 'cancel') {
+        await closeInitialSyncWizard(true);
+      } else if (action === 'back') {
+        wizardState.step = 'choose';
+        wizardState.preview = null;
+        wizardState.error = null;
+        renderMobileWizardSheet();
+      } else if (action === 'preview') {
+        wizardState.loading = true;
+        wizardState.loadingMessage = 'Comparing computer and phone data (read-only)...';
+        wizardState.error = null;
+        renderMobileWizardSheet();
+        try {
+          const preview = await api.previewInitialSync(
+            wizardState.peerDeviceId,
+            wizardState.strategy
+          );
+          wizardState.preview = preview;
+          wizardState.resolutions = {};
+          wizardState.step = 'preview';
+        } catch (err) {
+          wizardState.error = err instanceof Error ? err.message : String(err);
+        } finally {
+          wizardState.loading = false;
+          renderMobileWizardSheet();
+        }
+      } else if (action === 'confirm') {
+        const resolutions = Object.entries(wizardState.resolutions).map(([conflictId, val]) => ({
+          conflictId,
+          choice: val.choice,
+          manual: val.choice === 'manual_merge' ? val.manual || {} : null,
+        }));
+        wizardState.loading = true;
+        wizardState.loadingMessage =
+          'Creating pre-sync backups and committing synchronization atomically...';
+        wizardState.error = null;
+        renderMobileWizardSheet();
+        try {
+          const res = await api.executeInitialSync(
+            wizardState.peerDeviceId,
+            wizardState.strategy,
+            resolutions
+          );
+          wizardSheet?.classList.add('hidden');
+          await refreshData();
+          await refreshHistoryStatus();
+          await refreshMeta();
+          render();
+          showToast(
+            `Initial sync complete! (+${res.addedCount} / ~${res.updatedCount}, backups saved)`
+          );
+        } catch (err) {
+          wizardState.loading = false;
+          wizardState.error = err instanceof Error ? err.message : String(err);
+          renderMobileWizardSheet();
+        }
+      }
+    });
+  });
+}
+
+function openInitialSyncWizard(peerDeviceId, peerName) {
+  wizardState.peerDeviceId = peerDeviceId;
+  wizardState.peerName = peerName || 'Computer';
+  wizardState.step = 'choose';
+  wizardState.strategy = 'merge_both';
+  wizardState.preview = null;
+  wizardState.resolutions = {};
+  wizardState.loading = false;
+  wizardState.error = null;
+  wizardSheet?.classList.remove('hidden');
+  renderMobileWizardSheet();
+}
+
+async function closeInitialSyncWizard(cancelled = true) {
+  wizardSheet?.classList.add('hidden');
+  if (cancelled) {
+    try {
+      await api.cancelInitialSync();
+      await refreshMeta();
+      render();
+      showToast('Initial sync canceled. No data was modified.');
+    } catch {
+      // Ignore cancel cleanup errors
+    }
+  }
+}
+
+document.getElementById('pair-sheet-close')?.addEventListener('click', closeMobilePairSheet);
 pairSheet?.addEventListener('click', (e) => {
-  if (e.target === pairSheet) pairSheet.classList.add('hidden');
+  if (e.target === pairSheet) closeMobilePairSheet();
+});
+
+document
+  .getElementById('wizard-sheet-close')
+  ?.addEventListener('click', () => closeInitialSyncWizard(true));
+wizardSheet?.addEventListener('click', (e) => {
+  if (e.target === wizardSheet) closeInitialSyncWizard(true);
 });
 
 document.querySelectorAll('#m-kind-switch .seg-opt').forEach((b) => {
@@ -1802,7 +2351,11 @@ importInput?.addEventListener('change', async (e) => {
 // External hardware keyboard Undo/Redo support (never hijacks transient search/sheet/task inputs)
 document.addEventListener('keydown', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
-  if (!createSheet?.classList.contains('hidden') || !pairSheet?.classList.contains('hidden')) {
+  if (
+    !createSheet?.classList.contains('hidden') ||
+    !pairSheet?.classList.contains('hidden') ||
+    !wizardSheet?.classList.contains('hidden')
+  ) {
     return;
   }
 
@@ -1834,8 +2387,10 @@ window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (!createSheet?.classList.contains('hidden')) {
     closeCreateSheet();
+  } else if (!wizardSheet?.classList.contains('hidden')) {
+    closeInitialSyncWizard(true);
   } else if (!pairSheet?.classList.contains('hidden')) {
-    pairSheet.classList.add('hidden');
+    closeMobilePairSheet();
   } else if (state.openNoteId) {
     closeEditor();
   }
@@ -1861,6 +2416,12 @@ window.addEventListener('keydown', (e) => {
   await onAppEvent('history-applied', async () => {
     await refreshData({ forceSyncEditor: true });
     await refreshMeta();
+  });
+  await onAppEvent('sync-state-changed', async () => {
+    await refreshMeta();
+    if (state.activeTab === 'settings' && !state.openNoteId) {
+      render();
+    }
   });
 
   // Automatically re-evaluate local recurrence periods across midnight

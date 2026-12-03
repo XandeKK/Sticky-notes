@@ -5,6 +5,15 @@ import {
   getResetCountdown,
   WEEKDAY_NAMES,
 } from './recurrence.js';
+import {
+  formatSyncTimestamp,
+  mountSafeQrSvg,
+  renderPeersListHtml,
+  renderPersistedConflictsHtml,
+  renderSyncBackupsHtml,
+  renderSyncHistoryHtml,
+  syncStatusTone,
+} from './sync-ui.js';
 
 const initialTabParam = new URLSearchParams(window.location.search).get('tab');
 
@@ -15,6 +24,11 @@ const state = {
   preferences: { ...DEFAULT_PREFERENCES },
   systemInfo: null,
   syncStatus: null,
+  syncServerInfo: null,
+  syncPeers: [],
+  syncHistory: [],
+  syncBackups: [],
+  syncConflicts: [],
   activeTab: ['notes', 'history', 'archive', 'settings'].includes(initialTabParam)
     ? initialTabParam
     : 'notes',
@@ -531,9 +545,22 @@ function renderArchiveTab() {
 
 async function refreshSystemInfo() {
   try {
-    const [info, sync] = await Promise.all([api.getSystemInfo(), api.getSyncStatus()]);
+    const [info, sync, serverInfo, peers, history, backups, conflicts] = await Promise.all([
+      api.getSystemInfo(),
+      api.getSyncStatus(),
+      api.getSyncServerInfo().catch(() => null),
+      api.getSyncPeers().catch(() => []),
+      api.getSyncHistory(25).catch(() => []),
+      api.getSyncBackups().catch(() => []),
+      api.getSyncConflicts().catch(() => []),
+    ]);
     state.systemInfo = info;
     state.syncStatus = sync;
+    state.syncServerInfo = serverInfo;
+    state.syncPeers = Array.isArray(peers) ? peers : [];
+    state.syncHistory = Array.isArray(history) ? history : [];
+    state.syncBackups = Array.isArray(backups) ? backups : [];
+    state.syncConflicts = Array.isArray(conflicts) ? conflicts : [];
   } catch (err) {
     console.warn('[manager] failed to refresh system info:', err);
   }
@@ -858,26 +885,108 @@ function renderSettingsTab() {
         <section class="settings-group">
           ${(() => {
             const sync = state.syncStatus || {
-              protocolImplemented: false,
-              stateLabel: 'Local only (LAN sync protocol pending)',
+              protocolImplemented: true,
+              state: 'disconnected',
+              stateLabel: 'Disconnected',
               connectionStatus: 'Not paired',
               deviceId: 'Initializing...',
               deviceName: 'Linux Desktop',
               role: 'server',
+              pairedPeerName: null,
+              initialSyncCompleted: false,
+              autoSyncEnabled: true,
               lastSyncAt: null,
               trackedEntities: 0,
               tombstoneCount: 0,
               latestChangeSeq: 0,
+              pendingChanges: 0,
+              conflictCount: 0,
+              serverHost: null,
+              serverPort: 45821,
+              progressMessage: null,
+              lastError: null,
             };
-            const roleLabel = sync.role === 'server' ? 'Linux Desktop (Server)' : 'Mobile (Client)';
+            const srv = state.syncServerInfo || {
+              running: Boolean(sync.serverHost),
+              host: sync.serverHost || '127.0.0.1',
+              port: sync.serverPort || 45821,
+              mdnsActive: false,
+              pendingRequests: [],
+            };
+            const pendingReqs = Array.isArray(srv.pendingRequests) ? srv.pendingRequests : [];
+            const activePeers = (state.syncPeers || []).filter((peer) => !peer.revokedAt);
+            const canSyncNow = activePeers.some((peer) => peer.initialSyncCompleted);
+            const tone = syncStatusTone(sync.state);
+
             return `
               <div class="settings-row">
                 <div class="settings-row-text">
-                  <div class="settings-label">Sync Status</div>
-                  <div class="settings-hint">Connection: ${escapeHtml(sync.connectionStatus)} · Last Sync: ${escapeHtml(sync.lastSyncAt || 'Never')} · Role: ${escapeHtml(roleLabel)}</div>
+                  <div class="settings-label">Synchronization Status</div>
+                  <div class="settings-hint">
+                    Connected Device: <strong>${escapeHtml(sync.pairedPeerName || 'None')}</strong> · Last Sync: ${escapeHtml(formatSyncTimestamp(sync.lastSyncAt))} · Pending Changes: <span class="tabular">${sync.pendingChanges || 0}</span>
+                  </div>
                 </div>
                 <div class="settings-control">
-                  <span style="font-size: 12px; color: var(--text-secondary);">${escapeHtml(sync.stateLabel)}</span>
+                  <span class="sync-status-pill ${tone}">${escapeHtml(sync.stateLabel || 'Disconnected')}</span>
+                </div>
+              </div>
+
+              ${
+                sync.progressMessage
+                  ? `<div class="settings-row"><div class="sync-alert info" style="width: 100%;">${escapeHtml(sync.progressMessage)}</div></div>`
+                  : ''
+              }
+              ${
+                sync.lastError
+                  ? `<div class="settings-row"><div class="sync-alert error" style="width: 100%;">${escapeHtml(sync.lastError)}</div></div>`
+                  : ''
+              }
+
+              ${
+                pendingReqs.length > 0
+                  ? `
+                <div class="settings-row">
+                  <div style="width: 100%; display: flex; flex-direction: column; gap: 8px;">
+                    ${pendingReqs
+                      .map(
+                        (req) => `
+                      <div class="sync-pending-card">
+                        <div class="sync-pending-title">Incoming Pairing Request: ${escapeHtml(req.clientDeviceName)}</div>
+                        <div class="sync-pending-meta tabular">Platform: ${escapeHtml(req.clientPlatform)} · LAN IP: ${escapeHtml(req.remoteIp)} · Device ID: ${escapeHtml(req.clientDeviceId)}</div>
+                        <div class="sync-pending-actions">
+                          <button type="button" class="btn btn-secondary" data-reject-pair="${escapeHtml(req.requestId)}">Reject</button>
+                          <button type="button" class="btn btn-primary" data-approve-pair="${escapeHtml(req.requestId)}">Authorize Device</button>
+                        </div>
+                      </div>
+                    `
+                      )
+                      .join('')}
+                  </div>
+                </div>
+              `
+                  : ''
+              }
+
+              <div class="settings-row">
+                <div class="settings-row-text">
+                  <div class="settings-label">LAN Server &amp; Discovery</div>
+                  <div class="settings-hint tabular">
+                    Address: <strong>${escapeHtml(srv.host)}:${srv.port}</strong> · Local Server: ${srv.running ? 'Listening (LAN only)' : 'Inactive'} · mDNS: ${srv.mdnsActive ? 'Broadcasting' : 'Manual IP ready'}
+                  </div>
+                </div>
+                <div class="settings-control">
+                  <button id="btn-pair-device" type="button" class="btn btn-primary" style="padding: 5px 11px; font-size: 12px;">Pair New Device</button>
+                  <button id="btn-manual-sync" type="button" class="btn btn-secondary" style="padding: 5px 11px; font-size: 12px;" ${canSyncNow ? '' : 'disabled'}>Sync Now</button>
+                </div>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-row-text">
+                  <div class="settings-label">Automatic Background Sync</div>
+                  <div class="settings-hint">Automatically notify and synchronize paired mobile devices over your local network</div>
+                </div>
+                <div class="settings-control">
+                  <input id="pref-auto-sync" type="checkbox" ${sync.autoSyncEnabled !== false ? 'checked' : ''} />
                 </div>
               </div>
 
@@ -892,14 +1001,30 @@ function renderSettingsTab() {
                 </div>
               </div>
 
+              ${
+                state.syncConflicts.length > 0
+                  ? `<div class="settings-row"><div style="width: 100%;">${renderPersistedConflictsHtml(state.syncConflicts, { isMobile: false })}</div></div>`
+                  : ''
+              }
+
               <div class="settings-row">
-                <div class="settings-row-text">
-                  <div class="settings-label">Pair Android Device</div>
-                  <div class="settings-hint">SQLite UUID, version, and tombstone tracking is active; LAN transport pairing will be enabled in Phase 2</div>
+                <div style="width: 100%; display: flex; flex-direction: column; gap: 6px;">
+                  <div class="settings-label">Paired Devices (${activePeers.length})</div>
+                  ${renderPeersListHtml(state.syncPeers, { isMobile: false })}
                 </div>
-                <div class="settings-control">
-                  <button id="btn-pair-device" type="button" class="btn btn-secondary" style="padding: 4px 10px; font-size: 11.5px;">Pair Device</button>
-                  <button id="btn-manual-sync" type="button" class="btn btn-secondary" style="padding: 4px 10px; font-size: 11.5px;" ${sync.protocolImplemented ? '' : 'disabled'} title="Disabled until Phase 2 LAN sync transport is implemented">Sync Now</button>
+              </div>
+
+              <div class="settings-row">
+                <div style="width: 100%; display: flex; flex-direction: column; gap: 6px;">
+                  <div class="settings-label">Synchronization History</div>
+                  ${renderSyncHistoryHtml(state.syncHistory)}
+                </div>
+              </div>
+
+              <div class="settings-row">
+                <div style="width: 100%; display: flex; flex-direction: column; gap: 6px;">
+                  <div class="settings-label">Recoverable Pre-Sync Backups</div>
+                  ${renderSyncBackupsHtml(state.syncBackups, { isMobile: false })}
                 </div>
               </div>
             `;
@@ -1082,8 +1207,107 @@ function renderSettingsTab() {
     }
   });
 
+  mainEl.querySelector('#pref-auto-sync')?.addEventListener('change', async (e) => {
+    try {
+      state.syncStatus = await api.setAutoSyncEnabled(e.target.checked);
+      showToast(e.target.checked ? 'Automatic LAN sync enabled.' : 'Automatic LAN sync paused.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update auto-sync setting.');
+    }
+  });
+
   mainEl.querySelector('#btn-pair-device')?.addEventListener('click', () => {
-    showToast('Local sync metadata is ready. LAN pairing transport is scheduled for Phase 2.');
+    openPairingModal();
+  });
+
+  mainEl.querySelector('#btn-manual-sync')?.addEventListener('click', async () => {
+    try {
+      await api.triggerSyncNow();
+      await refreshSystemInfo();
+      render();
+      showToast('Synchronization triggered over LAN.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Sync failed.');
+    }
+  });
+
+  mainEl.querySelectorAll('[data-approve-pair]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const requestId = btn.getAttribute('data-approve-pair');
+      if (!requestId) return;
+      try {
+        await api.approvePairingRequest(requestId);
+        await refreshSystemInfo();
+        closePairingModal(false);
+        render();
+        showToast('Device authorized. Choose initial sync option on your phone.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Authorization failed.');
+      }
+    });
+  });
+
+  mainEl.querySelectorAll('[data-reject-pair]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const requestId = btn.getAttribute('data-reject-pair');
+      if (!requestId) return;
+      try {
+        await api.rejectPairingRequest(requestId);
+        await refreshSystemInfo();
+        render();
+        showToast('Pairing request rejected.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to reject request.');
+      }
+    });
+  });
+
+  mainEl.querySelectorAll('[data-revoke-peer]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const peerId = btn.getAttribute('data-revoke-peer');
+      if (!peerId) return;
+      try {
+        await api.revokeSyncPeer(peerId);
+        await refreshSystemInfo();
+        render();
+        showToast('Paired device access revoked.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to revoke device.');
+      }
+    });
+  });
+
+  mainEl.querySelectorAll('[data-resolve-conflict]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const conflictId = btn.getAttribute('data-resolve-conflict');
+      const choice = btn.getAttribute('data-resolve-choice');
+      if (!conflictId || !choice) return;
+      try {
+        await api.resolveSyncConflict(conflictId, choice, null);
+        await refreshData();
+        await refreshSystemInfo();
+        render();
+        showToast('Conflict resolved and saved.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to resolve conflict.');
+      }
+    });
+  });
+
+  mainEl.querySelectorAll('[data-restore-backup]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const backupId = btn.getAttribute('data-restore-backup');
+      if (!backupId) return;
+      try {
+        await api.restoreSyncBackup(backupId);
+        await refreshData();
+        await refreshSystemInfo();
+        render();
+        showToast('Pre-sync SQLite backup restored.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Backup restore failed.');
+      }
+    });
   });
 
   // Fixed footer actions
@@ -1392,6 +1616,150 @@ importInput.addEventListener('change', async (e) => {
   }
 });
 
+// ============================================================================
+// Linux LAN Pairing Modal (QR Code + 6-Digit Temporary Code + Approval)
+// ============================================================================
+const pairModal = document.getElementById('pair-modal');
+const pairModalBody = document.getElementById('pair-modal-body');
+let activePairSession = null;
+
+function renderPairingModalBody() {
+  if (!pairModalBody) return;
+  const pendingReqs = state.syncServerInfo?.pendingRequests || [];
+
+  if (!activePairSession) {
+    pairModalBody.innerHTML = `<div class="sync-wizard-loading"><div class="sync-wizard-step-title">Starting temporary LAN pairing session...</div></div>`;
+    return;
+  }
+
+  pairModalBody.innerHTML = `
+    <div class="sync-muted-note">
+      On your Android phone, open <strong>Settings → Synchronization → Pair Computer</strong>, scan or paste the QR payload, or enter the LAN address and 6-digit code below.
+    </div>
+
+    <div class="sync-qr-panel">
+      <div id="pair-qr-mount" class="sync-qr-frame"></div>
+      <div class="sync-code-display" aria-label="6-digit pairing code">${escapeHtml(activePairSession.pairingCode)}</div>
+      <div class="sync-endpoint-chip">${escapeHtml(activePairSession.host)}:${activePairSession.port}</div>
+      <div class="sync-muted-note">Expires at ${escapeHtml(formatSyncTimestamp(activePairSession.expiresAt))} · Single-use · LAN only</div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: center;">
+        <button id="btn-copy-qr-payload" type="button" class="btn btn-secondary" style="font-size: 12px;">Copy QR Payload</button>
+        <button id="btn-regen-pair-code" type="button" class="btn btn-secondary" style="font-size: 12px;">Regenerate Code</button>
+      </div>
+    </div>
+
+    ${
+      pendingReqs.length > 0
+        ? pendingReqs
+            .map(
+              (req) => `
+          <div class="sync-pending-card">
+            <div class="sync-pending-title">Authorization Requested: ${escapeHtml(req.clientDeviceName)}</div>
+            <div class="sync-pending-meta tabular">${escapeHtml(req.clientPlatform)} · ${escapeHtml(req.remoteIp)}</div>
+            <div class="sync-pending-actions">
+              <button type="button" class="btn btn-secondary" data-modal-reject="${escapeHtml(req.requestId)}">Reject</button>
+              <button type="button" class="btn btn-primary" data-modal-approve="${escapeHtml(req.requestId)}">Authorize Device</button>
+            </div>
+          </div>
+        `
+            )
+            .join('')
+        : `<div class="sync-alert info">Waiting for your phone to connect over local Wi-Fi/LAN...</div>`
+    }
+
+    <div class="modal-foot">
+      <button id="btn-pair-modal-cancel" type="button" class="btn btn-ghost">Close &amp; Cancel Session</button>
+    </div>
+  `;
+
+  mountSafeQrSvg(pairModalBody.querySelector('#pair-qr-mount'), activePairSession.qrSvg);
+
+  pairModalBody.querySelector('#btn-copy-qr-payload')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(activePairSession.qrPayload || '');
+      showToast('Pairing QR payload copied.');
+    } catch {
+      showToast(`Code: ${activePairSession.pairingCode} · ${activePairSession.host}:${activePairSession.port}`);
+    }
+  });
+
+  pairModalBody.querySelector('#btn-regen-pair-code')?.addEventListener('click', () => {
+    openPairingModal();
+  });
+
+  pairModalBody.querySelector('#btn-pair-modal-cancel')?.addEventListener('click', () => {
+    closePairingModal(true);
+  });
+
+  pairModalBody.querySelectorAll('[data-modal-approve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const requestId = btn.getAttribute('data-modal-approve');
+      if (!requestId) return;
+      try {
+        await api.approvePairingRequest(requestId);
+        await refreshSystemInfo();
+        closePairingModal(false);
+        render();
+        showToast('Device authorized! Choose your initial sync option on the phone.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Authorization failed.');
+      }
+    });
+  });
+
+  pairModalBody.querySelectorAll('[data-modal-reject]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const requestId = btn.getAttribute('data-modal-reject');
+      if (!requestId) return;
+      try {
+        await api.rejectPairingRequest(requestId);
+        await refreshSystemInfo();
+        renderPairingModalBody();
+        showToast('Pairing request rejected.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Reject failed.');
+      }
+    });
+  });
+}
+
+async function openPairingModal() {
+  if (!pairModal) return;
+  activePairSession = null;
+  pairModal.classList.remove('hidden');
+  renderPairingModalBody();
+  try {
+    activePairSession = await api.startPairingSession();
+    await refreshSystemInfo();
+    renderPairingModalBody();
+  } catch (err) {
+    if (pairModalBody) {
+      pairModalBody.innerHTML = `
+        <div class="sync-alert error">${escapeHtml(err instanceof Error ? err.message : 'Failed to start pairing session.')}</div>
+        <div class="modal-foot"><button id="btn-pair-err-close" type="button" class="btn btn-secondary">Close</button></div>
+      `;
+      pairModalBody.querySelector('#btn-pair-err-close')?.addEventListener('click', () => closePairingModal(false));
+    }
+  }
+}
+
+async function closePairingModal(cancelBackend = true) {
+  pairModal?.classList.add('hidden');
+  activePairSession = null;
+  if (cancelBackend) {
+    try {
+      await api.cancelPairingSession();
+    } catch {
+      // Ignore if already completed
+    }
+  }
+}
+
+document.getElementById('pair-modal-close')?.addEventListener('click', () => closePairingModal(true));
+pairModal?.addEventListener('click', (e) => {
+  if (e.target === pairModal) closePairingModal(true);
+});
+
 // Initialize Manager window
 (async function init() {
   await refreshSystemInfo();
@@ -1417,6 +1785,29 @@ importInput.addEventListener('change', async (e) => {
     if (['hidden', 'collapsed', 'expanded'].includes(nextVis)) {
       state.sidebarVisibility = nextVis;
       syncSidebarToggleButtons();
+    }
+  });
+  await onAppEvent('sync-state-changed', async () => {
+    await refreshSystemInfo();
+    if (state.activeTab === 'settings') render();
+    if (pairModal && !pairModal.classList.contains('hidden')) {
+      renderPairingModalBody();
+    }
+  });
+  await onAppEvent('sync-pairing-request', async (req) => {
+    await refreshSystemInfo();
+    showToast(`Pairing request from ${req?.clientDeviceName || 'Android device'}.`);
+    if (pairModal && !pairModal.classList.contains('hidden')) {
+      renderPairingModalBody();
+    } else if (state.activeTab === 'settings') {
+      render();
+    }
+  });
+  await onAppEvent('sync-pairing-updated', async () => {
+    await refreshSystemInfo();
+    if (state.activeTab === 'settings') render();
+    if (pairModal && !pairModal.classList.contains('hidden')) {
+      renderPairingModalBody();
     }
   });
   await onAppEvent('navigate-manager-tab', async (tab) => {

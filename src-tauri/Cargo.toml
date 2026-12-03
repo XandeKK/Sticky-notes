@@ -20,6 +20,17 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+mdns-sd = "0.11"
+local-ip-address = "0.6"
+qrcode = { version = "0.14", features = ["svg"] }
 
 # Desktop-only dependencies (Linux, macOS, Windows) — excluded on Android/iOS builds
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
@@ -27,6 +38,7 @@ tauri = { version = "~2.12.7", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 dirs = "5"
+axum = { version = "0.7", features = ["ws", "json"] }
 
 # Linux desktop-only window management (GTK3 + KDE Plasma 6 Wayland org_kde_plasma_shell)
 [target.'cfg(target_os = "linux")'.dependencies]

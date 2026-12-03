@@ -27,7 +27,7 @@ fn normalize_checklist_recurrence(rec: Option<String>) -> Option<String> {
     }
 }
 
-fn next_change_seq_on_conn(conn: &Connection) -> Result<i64> {
+pub(crate) fn next_change_seq_on_conn(conn: &Connection) -> Result<i64> {
     conn.query_row(
         "SELECT COALESCE(MAX(change_seq), 0) + 1 FROM sync_metadata",
         [],
@@ -35,7 +35,7 @@ fn next_change_seq_on_conn(conn: &Connection) -> Result<i64> {
     )
 }
 
-fn record_sync_upsert_on_conn(
+pub(crate) fn record_sync_upsert_on_conn(
     conn: &Connection,
     device_id: &str,
     entity_type: &str,
@@ -45,8 +45,8 @@ fn record_sync_upsert_on_conn(
     let seq = next_change_seq_on_conn(conn)?;
     conn.execute(
         "INSERT INTO sync_metadata (
-            entity_type, entity_id, version, origin_device_id, updated_at, deleted_at, change_seq
-         ) VALUES (?1, ?2, 1, ?3, ?4, NULL, ?5)
+            entity_type, entity_id, version, last_synced_version, origin_device_id, updated_at, deleted_at, change_seq
+         ) VALUES (?1, ?2, 1, 0, ?3, ?4, NULL, ?5)
          ON CONFLICT(entity_type, entity_id) DO UPDATE SET
             version = sync_metadata.version + 1,
             origin_device_id = excluded.origin_device_id,
@@ -58,7 +58,7 @@ fn record_sync_upsert_on_conn(
     Ok(())
 }
 
-fn record_sync_tombstone_on_conn(
+pub(crate) fn record_sync_tombstone_on_conn(
     conn: &Connection,
     device_id: &str,
     entity_type: &str,
@@ -68,8 +68,8 @@ fn record_sync_tombstone_on_conn(
     let seq = next_change_seq_on_conn(conn)?;
     conn.execute(
         "INSERT INTO sync_metadata (
-            entity_type, entity_id, version, origin_device_id, updated_at, deleted_at, change_seq
-         ) VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5)
+            entity_type, entity_id, version, last_synced_version, origin_device_id, updated_at, deleted_at, change_seq
+         ) VALUES (?1, ?2, 1, 0, ?3, ?4, ?4, ?5)
          ON CONFLICT(entity_type, entity_id) DO UPDATE SET
             version = sync_metadata.version + 1,
             origin_device_id = excluded.origin_device_id,
@@ -168,9 +168,9 @@ fn describe_note_update(before: &StickyNote, after: &StickyNote) -> &'static str
 }
 
 pub struct Database {
-    conn: Connection,
-    path: PathBuf,
-    device_id: String,
+    pub(crate) conn: Connection,
+    pub(crate) path: PathBuf,
+    pub(crate) device_id: String,
 }
 
 impl Database {
@@ -178,6 +178,15 @@ impl Database {
     /// Used directly on Android (private app storage from `app.path().app_local_data_dir()`)
     /// and delegated to by `open_default()` on desktop platforms.
     pub fn open_at_path(db_path: PathBuf) -> Result<Self> {
+        Self::open_at_path_internal(db_path, true)
+    }
+
+    #[cfg(test)]
+    pub fn open_at_path_empty(db_path: PathBuf) -> Result<Self> {
+        Self::open_at_path_internal(db_path, false)
+    }
+
+    fn open_at_path_internal(db_path: PathBuf, seed: bool) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -190,7 +199,9 @@ impl Database {
         };
         db.run_migrations()?;
         db.device_id = db.ensure_sync_device()?;
-        db.seed_if_empty()?;
+        if seed {
+            db.seed_if_empty()?;
+        }
         db.backfill_sync_metadata()?;
         Ok(db)
     }
@@ -248,6 +259,7 @@ impl Database {
                 entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'task', 'completion')),
                 entity_id TEXT NOT NULL,
                 version INTEGER NOT NULL DEFAULT 1,
+                last_synced_version INTEGER NOT NULL DEFAULT 0,
                 origin_device_id TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 deleted_at TEXT,
@@ -267,8 +279,85 @@ impl Database {
                 last_sync_at TEXT,
                 last_sync_status TEXT NOT NULL DEFAULT 'not_configured',
                 conflict_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_peers (
+                peer_device_id TEXT PRIMARY KEY,
+                peer_name TEXT NOT NULL,
+                peer_platform TEXT NOT NULL,
+                peer_role TEXT NOT NULL CHECK (peer_role IN ('server', 'client')),
+                peer_host TEXT,
+                peer_port INTEGER,
+                shared_secret_b64 TEXT NOT NULL,
+                auth_token_hash TEXT NOT NULL,
+                auth_token_client TEXT,
+                initial_sync_completed INTEGER NOT NULL DEFAULT 0,
+                initial_sync_strategy TEXT,
+                paired_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_history (
+                id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                completed_at TEXT NOT NULL,
+                source_device_id TEXT NOT NULL,
+                source_device_name TEXT NOT NULL,
+                target_device_id TEXT NOT NULL,
+                target_device_name TEXT NOT NULL,
+                sync_type TEXT NOT NULL,
+                added_count INTEGER NOT NULL DEFAULT 0,
+                updated_count INTEGER NOT NULL DEFAULT 0,
+                deleted_count INTEGER NOT NULL DEFAULT 0,
+                resolved_conflicts INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'cancelled')),
+                error_message TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_history_completed_at
+                ON sync_history(completed_at DESC);
+
+            CREATE TABLE IF NOT EXISTS sync_backups (
+                id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_conflicts (
+                id TEXT PRIMARY KEY,
+                peer_device_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'task')),
+                entity_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                local_json TEXT NOT NULL,
+                remote_json TEXT NOT NULL,
+                local_meta_json TEXT NOT NULL,
+                remote_meta_json TEXT NOT NULL,
+                detected_at TEXT NOT NULL,
+                resolved_at TEXT,
+                resolution TEXT
             );",
         )?;
+
+        // Safe in-place upgrade for databases created in Phase 1 before `last_synced_version` existed
+        let mut meta_stmt = self.conn.prepare("PRAGMA table_info(sync_metadata)")?;
+        let meta_cols = meta_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>>>()?;
+        drop(meta_stmt);
+        if !meta_cols.iter().any(|c| c == "last_synced_version") {
+            self.conn.execute(
+                "ALTER TABLE sync_metadata ADD COLUMN last_synced_version INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
+        // Update sync_device protocol_version cleanly to current version
+        let _ = self.conn.execute(
+            "UPDATE sync_device SET protocol_version = ?1 WHERE protocol_version < ?1",
+            params![SYNC_PROTOCOL_VERSION],
+        );
 
         Ok(())
     }
@@ -717,91 +806,7 @@ impl Database {
     }
 
     pub fn get_sync_status(&self) -> Result<SyncStatusSummary> {
-        let (device_id, device_name, platform, role, paired_peer_id, paired_peer_name, paired_peer_host, protocol_version): (
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            i32,
-        ) = self.conn.query_row(
-            "SELECT device_id, device_name, platform, role,
-                    paired_peer_id, paired_peer_name, paired_peer_host, protocol_version
-             FROM sync_device LIMIT 1",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                ))
-            },
-        )?;
-
-        let tracked_entities: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM sync_metadata WHERE deleted_at IS NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        let tombstone_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM sync_metadata WHERE deleted_at IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        let latest_change_seq: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(change_seq), 0) FROM sync_metadata",
-            [],
-            |row| row.get(0),
-        )?;
-
-        let cursor_row: Option<(i64, Option<String>, i64)> = self
-            .conn
-            .query_row(
-                "SELECT last_pushed_seq, last_sync_at, conflict_count
-                 FROM sync_cursors
-                 ORDER BY last_sync_at DESC
-                 LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-
-        let (last_pushed_seq, last_sync_at, conflict_count) =
-            cursor_row.unwrap_or((0, None, 0));
-
-        let pending_changes: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM sync_metadata WHERE change_seq > ?1",
-            params![last_pushed_seq],
-            |row| row.get(0),
-        )?;
-
-        Ok(SyncStatusSummary {
-            protocol_implemented: false,
-            state: "not_configured".to_string(),
-            state_label: "Local only (LAN sync protocol pending)".to_string(),
-            connection_status: "Not paired".to_string(),
-            device_id,
-            device_name,
-            platform,
-            role,
-            paired_peer_id,
-            paired_peer_name,
-            paired_peer_host,
-            last_sync_at,
-            tracked_entities: tracked_entities.max(0) as usize,
-            tombstone_count: tombstone_count.max(0) as usize,
-            latest_change_seq,
-            pending_changes: pending_changes.max(0) as usize,
-            conflict_count: conflict_count.max(0) as usize,
-            protocol_version,
-        })
+        self.build_sync_status_summary(None, None, None, None, None, None, true)
     }
 
     pub fn update_device_name(&self, new_name: &str) -> Result<SyncStatusSummary> {

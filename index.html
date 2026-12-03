@@ -15,6 +15,7 @@
     />
     <link rel="stylesheet" href="/src/styles/base.css" />
     <link rel="stylesheet" href="/src/styles/manager.css" />
+    <link rel="stylesheet" href="/src/styles/sync.css" />
   </head>
   <body class="manager-body">
     <header class="manager-header">
@@ -131,6 +132,21 @@
             <button type="submit" class="btn btn-primary" id="modal-submit">Create & Open on Desktop</button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <!-- LAN Device Pairing Modal (Linux Server -> Android Client) -->
+    <div id="pair-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pair-modal-title">
+      <div class="modal-card sync-pair-modal-card">
+        <div class="modal-head">
+          <h2 id="pair-modal-title">Pair Android Device over LAN</h2>
+          <button id="pair-modal-close" type="button" class="icon-btn" aria-label="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+        <div id="pair-modal-body" class="sync-pair-body"></div>
       </div>
     </div>
 

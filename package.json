@@ -14,6 +14,7 @@
     "tauri:android:build:debug": "tauri android build --debug --apk",
     "tauri:android:build:apk": "tauri android build --apk",
     "clean": "rm -rf dist",
+    "test:sync": "node --test tests/sync.test.mjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

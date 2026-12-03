@@ -799,9 +799,9 @@ export const api = {
       (state.tasks?.length || 0) +
       (state.completions?.length || 0);
     return {
-      protocolImplemented: false,
-      state: 'not_configured',
-      stateLabel: 'Local only (LAN sync protocol pending)',
+      protocolImplemented: true,
+      state: 'disconnected',
+      stateLabel: 'Disconnected (run native Tauri app for LAN sync)',
       connectionStatus: 'Not paired',
       deviceId: device.deviceId,
       deviceName: device.deviceName,
@@ -810,13 +810,20 @@ export const api = {
       pairedPeerId: null,
       pairedPeerName: null,
       pairedPeerHost: null,
+      pairedPeerPort: null,
+      initialSyncCompleted: false,
+      autoSyncEnabled: true,
       lastSyncAt: null,
       trackedEntities: tracked,
       tombstoneCount: 0,
       latestChangeSeq: tracked,
       pendingChanges: tracked,
       conflictCount: 0,
-      protocolVersion: 1,
+      protocolVersion: 2,
+      serverHost: device.role === 'server' ? '127.0.0.1' : null,
+      serverPort: device.role === 'server' ? 45821 : null,
+      progressMessage: null,
+      lastError: null,
     };
   },
 
@@ -841,5 +848,123 @@ export const api = {
       }
     }
     return status;
+  },
+
+  // ---- Phase 2 Bidirectional LAN Synchronization Commands ----
+
+  async getSyncServerInfo() {
+    if (isNativeTauri()) return invoke('get_sync_server_info');
+    return {
+      running: false,
+      host: '127.0.0.1',
+      port: 45821,
+      mdnsActive: false,
+      activePairing: null,
+      pendingRequests: [],
+    };
+  },
+
+  async startPairingSession() {
+    if (isNativeTauri()) return invoke('start_pairing_session');
+    throw new Error('LAN pairing server requires running the native Linux Tauri app.');
+  },
+
+  async cancelPairingSession() {
+    if (isNativeTauri()) return invoke('cancel_pairing_session');
+  },
+
+  async approvePairingRequest(requestId) {
+    if (isNativeTauri()) return invoke('approve_pairing_request', { requestId });
+    throw new Error('Native Tauri runtime required.');
+  },
+
+  async rejectPairingRequest(requestId) {
+    if (isNativeTauri()) return invoke('reject_pairing_request', { requestId });
+  },
+
+  async discoverLanPeers() {
+    if (isNativeTauri()) return invoke('discover_lan_peers');
+    return [];
+  },
+
+  async requestDevicePairing(host, port, pairingCode, sessionId = null) {
+    if (isNativeTauri()) {
+      return invoke('request_device_pairing', {
+        host,
+        port: Number(port),
+        pairingCode: String(pairingCode),
+        sessionId,
+      });
+    }
+    throw new Error('LAN pairing requires running the native Android or Linux Tauri app.');
+  },
+
+  async pollPairingStatus() {
+    if (isNativeTauri()) return invoke('poll_pairing_status');
+    return { status: 'expired', peerDeviceId: null, peerName: null, host: null, port: null };
+  },
+
+  async previewInitialSync(peerDeviceId, strategy) {
+    if (isNativeTauri()) return invoke('preview_initial_sync', { peerDeviceId, strategy });
+    throw new Error('Native Tauri runtime required.');
+  },
+
+  async executeInitialSync(peerDeviceId, strategy, resolutions = []) {
+    if (isNativeTauri()) {
+      return invoke('execute_initial_sync', { peerDeviceId, strategy, resolutions });
+    }
+    throw new Error('Native Tauri runtime required.');
+  },
+
+  async cancelInitialSync() {
+    if (isNativeTauri()) return invoke('cancel_initial_sync');
+    return this.getSyncStatus();
+  },
+
+  async triggerSyncNow(peerDeviceId = null) {
+    if (isNativeTauri()) return invoke('trigger_sync_now', { peerDeviceId });
+    throw new Error('LAN synchronization requires running the native Tauri app.');
+  },
+
+  async setAutoSyncEnabled(enabled) {
+    if (isNativeTauri()) return invoke('set_auto_sync_enabled', { enabled: Boolean(enabled) });
+    return this.getSyncStatus();
+  },
+
+  async getSyncPeers() {
+    if (isNativeTauri()) return invoke('get_sync_peers');
+    return [];
+  },
+
+  async revokeSyncPeer(peerDeviceId) {
+    if (isNativeTauri()) return invoke('revoke_sync_peer', { peerDeviceId });
+    return this.getSyncStatus();
+  },
+
+  async getSyncHistory(limit = 40) {
+    if (isNativeTauri()) return invoke('get_sync_history', { limit });
+    return [];
+  },
+
+  async getSyncBackups() {
+    if (isNativeTauri()) return invoke('get_sync_backups');
+    return [];
+  },
+
+  async restoreSyncBackup(backupId) {
+    if (isNativeTauri()) return invoke('restore_sync_backup', { backupId });
+    throw new Error('Native Tauri runtime required.');
+  },
+
+  async getSyncConflicts() {
+    if (isNativeTauri()) return invoke('get_sync_conflicts');
+    return [];
+  },
+
+  async resolveSyncConflict(conflictId, choice, manual = null) {
+    if (isNativeTauri()) {
+      return invoke('resolve_sync_conflict', { conflictId, choice, manual });
+    }
+    throw new Error('Native Tauri runtime required.');
   },
 };

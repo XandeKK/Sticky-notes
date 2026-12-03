@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS sync_metadata (
     entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'task', 'completion')),
     entity_id TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
+    last_synced_version INTEGER NOT NULL DEFAULT 0,
     origin_device_id TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     deleted_at TEXT,
@@ -99,4 +100,63 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
     last_sync_status TEXT NOT NULL DEFAULT 'not_configured',
     conflict_count INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS sync_peers (
+    peer_device_id TEXT PRIMARY KEY,
+    peer_name TEXT NOT NULL,
+    peer_platform TEXT NOT NULL,
+    peer_role TEXT NOT NULL CHECK (peer_role IN ('server', 'client')),
+    peer_host TEXT,
+    peer_port INTEGER,
+    shared_secret_b64 TEXT NOT NULL,
+    auth_token_hash TEXT NOT NULL,
+    auth_token_client TEXT,
+    initial_sync_completed INTEGER NOT NULL DEFAULT 0,
+    initial_sync_strategy TEXT,
+    paired_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sync_history (
+    id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL,
+    source_device_id TEXT NOT NULL,
+    source_device_name TEXT NOT NULL,
+    target_device_id TEXT NOT NULL,
+    target_device_name TEXT NOT NULL,
+    sync_type TEXT NOT NULL,
+    added_count INTEGER NOT NULL DEFAULT 0,
+    updated_count INTEGER NOT NULL DEFAULT 0,
+    deleted_count INTEGER NOT NULL DEFAULT 0,
+    resolved_conflicts INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'cancelled')),
+    error_message TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_history_completed_at ON sync_history(completed_at DESC);
+
+CREATE TABLE IF NOT EXISTS sync_backups (
+    id TEXT PRIMARY KEY,
+    file_path TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    id TEXT PRIMARY KEY,
+    peer_device_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'task')),
+    entity_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    local_json TEXT NOT NULL,
+    remote_json TEXT NOT NULL,
+    local_meta_json TEXT NOT NULL,
+    remote_meta_json TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolution TEXT
+);
+
 
