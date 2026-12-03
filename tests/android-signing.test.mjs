@@ -10,6 +10,7 @@ import {
 } from '../scripts/configure-android-signing.mjs';
 
 const SAMPLE_TAURI_BUILD_GRADLE = `import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
@@ -25,13 +26,13 @@ val tauriProperties = Properties().apply {
 }
 
 android {
-    compileSdk = 35
+    compileSdk = 37
     namespace = "io.smartstickynotes.linux"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "io.smartstickynotes.linux"
         minSdk = 24
-        targetSdk = 35
+        targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "0.1.0")
     }
@@ -41,45 +42,175 @@ android {
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false
+            packaging {
+                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
+            }
         }
         getByName("release") {
-            isMinifyEnabled = true
+            optimization {
+                enable = true
+            }
             proguardFiles(
-                *fileTree(".") { include("**/*.pro") }
-                    .plus(getDefaultProguardFile("proguard-android-optimize.txt"))
-                    .toList().toTypedArray()
+                *fileTree(".") {
+                    include("**/*.pro")
+                    exclude("build/**")
+                }.files.toTypedArray()
             )
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_1_8
+    }
+}
+
+rust {
+    rootDirRel = "../../../"
+}
+`;
+
+const LEGACY_PATCHED_BUILD_GRADLE = `import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("rust")
+}
+
+val tauriProperties = Properties().apply {
+    val propFile = file("tauri.properties")
+    if (propFile.exists()) {
+        propFile.inputStream().use { load(it) }
+    }
+}
+
+android {
+    compileSdk = 37
+    namespace = "io.smartstickynotes.linux"
+    defaultConfig {
+        applicationId = "io.smartstickynotes.linux"
+        minSdk = 24
+        targetSdk = 37
+    }
+    // >>> SMART-STICKY-NOTES RELEASE SIGNING CONFIG START
+    val releaseKeystoreFile = releaseStorePath?.let { rawPath ->
+        val candidate = java.io.File(rawPath)
+        if (candidate.isAbsolute) candidate else rootProject.file(rawPath)
+    }
+    if (isReleaseTaskRequested && !hasReleaseSigningConfig) {
+        throw org.gradle.api.GradleException("missing")
+    }
+    signingConfigs {
+        if (hasReleaseSigningConfig) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+            }
+        }
+    }
+    // <<< SMART-STICKY-NOTES RELEASE SIGNING CONFIG END
+
+    buildTypes {
+        getByName("debug") {
+            isDebuggable = true
+        }
+        getByName("release") {
+            // >>> SMART-STICKY-NOTES RELEASE SIGNING ASSIGN START
+            if (hasReleaseSigningConfig) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // <<< SMART-STICKY-NOTES RELEASE SIGNING ASSIGN END
+            optimization {
+                enable = true
+            }
         }
     }
 }
 `;
 
-test('1. patchAndroidBuildGradle injects release signing config idempotently without altering app metadata or debug signing', () => {
+test('1. patchAndroidBuildGradle uses AGP 9 ApplicationExtension, explicit java.io.File import, and stays idempotent', () => {
   const once = patchAndroidBuildGradle(SAMPLE_TAURI_BUILD_GRADLE);
   const twice = patchAndroidBuildGradle(once);
 
   assert.equal(twice, once, 'Patching build.gradle.kts twice must be strictly idempotent');
-  assert.match(once, /signingConfigs\s*\{[\s\S]*create\("release"\)/);
+
+  // Top-level imports appear before `plugins {`
+  const pluginsIdx = once.indexOf('plugins {');
+  assert.ok(pluginsIdx > 0, 'plugins block must remain after imports');
+  const header = once.slice(0, pluginsIdx);
+  for (const imp of [
+    'import com.android.build.api.dsl.ApplicationExtension',
+    'import java.io.File',
+    'import java.util.Properties',
+    'import org.gradle.api.GradleException',
+    'import org.jetbrains.kotlin.gradle.dsl.JvmTarget',
+  ]) {
+    assert.ok(header.includes(imp), `Header must include ${imp}`);
+    assert.equal(
+      (once.match(new RegExp(imp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) || []).length,
+      1,
+      `Must not duplicate ${imp}`
+    );
+  }
+
+  // No deprecated top-level `android {` and no shadowed `java.io.File` / `org.gradle.api.GradleException` in body
+  assert.doesNotMatch(once, /^android\s*\{/m, 'Deprecated top-level android { must be migrated');
+  assert.match(
+    once,
+    /^extensions\.configure<ApplicationExtension>\s*\{/m,
+    'Must configure AGP 9 ApplicationExtension explicitly'
+  );
+  const body = once.slice(pluginsIdx);
+  assert.ok(!body.includes('java.io.File'), 'Must not use fully-qualified java.io.File inside script body');
+  assert.ok(!body.includes('org.gradle.api.GradleException'), 'Must use imported GradleException');
+  assert.ok(body.includes('val candidate = File(expanded)'));
+  assert.ok(body.includes('throw GradleException('));
+
+  // Release signing config & assignment are wired properly
+  assert.match(once, /signingConfigs\s*\{[\s\S]*maybeCreate\("release"\)\.apply\s*\{/);
   assert.match(once, /getByName\("release"\)\s*\{[\s\S]*signingConfig = signingConfigs\.getByName\("release"\)/);
   assert.ok(once.includes('applicationId = "io.smartstickynotes.linux"'));
   assert.ok(once.includes('minSdk = 24'));
   assert.ok(once.includes('tauri.android.versionCode'));
   assert.ok(once.includes('tauri.android.versionName'));
   assert.ok(once.includes('isDebuggable = true'));
-  assert.equal(
-    (once.match(/import java\.util\.Properties/g) || []).length,
-    1,
-    'Should not duplicate import java.util.Properties'
-  );
+  assert.ok(once.includes('optimization {'));
+
   // Ensure debug buildType was never given the release signingConfig
   const debugBlock = once.slice(once.indexOf('getByName("debug")'), once.indexOf('getByName("release")'));
   assert.ok(!debugBlock.includes('signingConfigs.getByName("release")'));
 });
 
-test('2. patchAndroidBuildGradle adds Properties import when missing and supports shorthand release block', () => {
+test('2. patchAndroidBuildGradle cleanly upgrades legacy patched build.gradle.kts and supports shorthand release block', () => {
+  const upgraded = patchAndroidBuildGradle(LEGACY_PATCHED_BUILD_GRADLE);
+  const upgradedAgain = patchAndroidBuildGradle(upgraded);
+  assert.equal(upgradedAgain, upgraded, 'Upgraded legacy file must be strictly idempotent');
+  assert.doesNotMatch(upgraded, /^android\s*\{/m);
+  assert.match(upgraded, /^extensions\.configure<ApplicationExtension>\s*\{/m);
+  assert.ok(!upgraded.slice(upgraded.indexOf('plugins {')).includes('java.io.File'));
+  assert.ok(!upgraded.slice(upgraded.indexOf('plugins {')).includes('org.gradle.api.GradleException'));
+  assert.equal(
+    (upgraded.match(/SMART-STICKY-NOTES RELEASE SIGNING CONFIG START/g) || []).length,
+    1,
+    'Legacy signing config block must be replaced in place without duplication'
+  );
+
   const minimal = `android {\n    buildTypes {\n        release {\n            isMinifyEnabled = false\n        }\n    }\n}\n`;
   const patched = patchAndroidBuildGradle(minimal);
-  assert.ok(patched.startsWith('import java.util.Properties\n'));
+  assert.ok(patched.includes('import com.android.build.api.dsl.ApplicationExtension\n'));
+  assert.ok(patched.includes('import java.io.File\n'));
+  assert.ok(patched.includes('import java.util.Properties\n'));
+  assert.ok(patched.includes('import org.gradle.api.GradleException\n'));
+  assert.match(patched, /^extensions\.configure<ApplicationExtension>\s*\{/m);
   assert.match(patched, /release\s*\{[\s\S]*signingConfig = signingConfigs\.getByName\("release"\)/);
 });
 

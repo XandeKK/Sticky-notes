@@ -19,69 +19,79 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const SIGNING_CREDENTIALS_START = '// >>> SMART-STICKY-NOTES RELEASE SIGNING CREDENTIALS START';
+const SIGNING_CREDENTIALS_END = '// <<< SMART-STICKY-NOTES RELEASE SIGNING CREDENTIALS END';
 const SIGNING_CONFIG_START = '// >>> SMART-STICKY-NOTES RELEASE SIGNING CONFIG START';
 const SIGNING_CONFIG_END = '// <<< SMART-STICKY-NOTES RELEASE SIGNING CONFIG END';
 const SIGNING_ASSIGN_START = '// >>> SMART-STICKY-NOTES RELEASE SIGNING ASSIGN START';
 const SIGNING_ASSIGN_END = '// <<< SMART-STICKY-NOTES RELEASE SIGNING ASSIGN END';
 
+const REQUIRED_IMPORTS = [
+  'import com.android.build.api.dsl.ApplicationExtension',
+  'import java.io.File',
+  'import java.util.Properties',
+  'import org.gradle.api.GradleException',
+];
+
+export const RELEASE_SIGNING_CREDENTIALS_BLOCK = `${SIGNING_CREDENTIALS_START}
+val releaseKeystoreProps = Properties().apply {
+    val propFile = rootProject.file("keystore.properties")
+    if (propFile.exists()) {
+        propFile.inputStream().use { load(it) }
+    }
+}
+
+fun resolveReleaseSigningValue(envName: String, vararg propKeys: String): String? {
+    val fromEnv = System.getenv(envName)?.trim()
+    if (!fromEnv.isNullOrEmpty()) return fromEnv
+    for (key in propKeys) {
+        val fromProp = releaseKeystoreProps.getProperty(key)?.trim()
+        if (!fromProp.isNullOrEmpty()) return fromProp
+    }
+    return null
+}
+
+val releaseStorePath = resolveReleaseSigningValue("ANDROID_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = resolveReleaseSigningValue("ANDROID_KEYSTORE_PASSWORD", "storePassword", "password")
+val releaseKeyAlias = resolveReleaseSigningValue("ANDROID_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword =
+    System.getenv("ANDROID_KEY_PASSWORD")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: resolveReleaseSigningValue("ANDROID_KEY_PASSWORD", "keyPassword", "storePassword", "password")
+        ?: releaseStorePassword
+val releaseKeystoreFile: File? = releaseStorePath?.let { rawPath ->
+    val expanded = if (rawPath.startsWith("~/")) {
+        System.getProperty("user.home") + rawPath.substring(1)
+    } else {
+        rawPath
+    }
+    val candidate = File(expanded)
+    if (candidate.isAbsolute) candidate else rootProject.file(expanded)
+}
+val hasReleaseSigningConfig =
+    releaseKeystoreFile?.exists() == true &&
+    !releaseStorePassword.isNullOrEmpty() &&
+    !releaseKeyAlias.isNullOrEmpty() &&
+    !releaseKeyPassword.isNullOrEmpty()
+
+val isReleaseTaskRequested = gradle.startParameter.taskNames.any { task ->
+    task.contains("Release", ignoreCase = true)
+}
+
+if (isReleaseTaskRequested && !hasReleaseSigningConfig) {
+    throw GradleException(
+        "Android release signing is not configured. Set ANDROID_KEYSTORE_PATH, " +
+            "ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD " +
+            "environment variables OR create src-tauri/gen/android/keystore.properties " +
+            "(see src-tauri/keystore.properties.example and ANDROID_SETUP.md)."
+    )
+}
+${SIGNING_CREDENTIALS_END}`;
+
 export const RELEASE_SIGNING_CONFIG_BLOCK = `${SIGNING_CONFIG_START}
-    val releaseKeystoreProps = Properties().apply {
-        val propFile = rootProject.file("keystore.properties")
-        if (propFile.exists()) {
-            propFile.inputStream().use { load(it) }
-        }
-    }
-
-    fun resolveReleaseSigningValue(envName: String, vararg propKeys: String): String? {
-        val fromEnv = System.getenv(envName)?.trim()
-        if (!fromEnv.isNullOrEmpty()) return fromEnv
-        for (key in propKeys) {
-            val fromProp = releaseKeystoreProps.getProperty(key)?.trim()
-            if (!fromProp.isNullOrEmpty()) return fromProp
-        }
-        return null
-    }
-
-    val releaseStorePath = resolveReleaseSigningValue("ANDROID_KEYSTORE_PATH", "storeFile")
-    val releaseStorePassword = resolveReleaseSigningValue("ANDROID_KEYSTORE_PASSWORD", "storePassword", "password")
-    val releaseKeyAlias = resolveReleaseSigningValue("ANDROID_KEY_ALIAS", "keyAlias")
-    val releaseKeyPassword =
-        System.getenv("ANDROID_KEY_PASSWORD")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: resolveReleaseSigningValue("ANDROID_KEY_PASSWORD", "keyPassword", "storePassword", "password")
-            ?: releaseStorePassword
-    val releaseKeystoreFile = releaseStorePath?.let { rawPath ->
-        val expanded = if (rawPath.startsWith("~/")) {
-            System.getProperty("user.home") + rawPath.substring(1)
-        } else {
-            rawPath
-        }
-        val candidate = java.io.File(expanded)
-        if (candidate.isAbsolute) candidate else rootProject.file(expanded)
-    }
-    val hasReleaseSigningConfig =
-        releaseKeystoreFile != null &&
-        releaseKeystoreFile.exists() &&
-        !releaseStorePassword.isNullOrEmpty() &&
-        !releaseKeyAlias.isNullOrEmpty() &&
-        !releaseKeyPassword.isNullOrEmpty()
-
-    val isReleaseTaskRequested = gradle.startParameter.taskNames.any { task ->
-        task.contains("Release", ignoreCase = true)
-    }
-
-    if (isReleaseTaskRequested && !hasReleaseSigningConfig) {
-        throw org.gradle.api.GradleException(
-            "Android release signing is not configured. Set ANDROID_KEYSTORE_PATH, " +
-                "ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD " +
-                "environment variables OR create src-tauri/gen/android/keystore.properties " +
-                "(see src-tauri/keystore.properties.example and ANDROID_SETUP.md)."
-        )
-    }
-
     signingConfigs {
         if (hasReleaseSigningConfig) {
-            create("release") {
+            maybeCreate("release").apply {
                 storeFile = releaseKeystoreFile
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
@@ -112,18 +122,73 @@ function replaceOrInsertBlock(content, startMarker, endMarker, replacement, inse
   return insertFn(content, replacement);
 }
 
+function ensureTopLevelImports(content) {
+  const missingImports = REQUIRED_IMPORTS.filter((imp) => {
+    const fqcn = imp.replace(/^import\s+/, '');
+    return !new RegExp(`^\\s*import\\s+${escapeRegExp(fqcn)}\\b`, 'm').test(content);
+  });
+
+  if (missingImports.length === 0) {
+    return content;
+  }
+
+  const lines = content.split('\n');
+  let lastImportLine = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith('import ')) {
+      lastImportLine = i;
+    } else if (trimmed !== '' && !trimmed.startsWith('//') && !trimmed.startsWith('/*') && !trimmed.startsWith('*')) {
+      break;
+    }
+  }
+
+  if (lastImportLine !== -1) {
+    lines.splice(lastImportLine + 1, 0, ...missingImports);
+    return lines.join('\n');
+  }
+
+  return `${missingImports.join('\n')}\n\n${content}`;
+}
+
 /**
  * Patches Tauri 2's generated `app/build.gradle.kts` content idempotently.
  */
 export function patchAndroidBuildGradle(originalContent) {
   let updated = originalContent;
 
-  // 1. Ensure `import java.util.Properties` exists at the top of the file.
-  if (!/^\s*import\s+java\.util\.Properties\b/m.test(updated)) {
-    updated = `import java.util.Properties\n\n${updated}`;
+  // 1. Ensure required JVM & AGP 9 DSL imports exist at the top of the script.
+  updated = ensureTopLevelImports(updated);
+
+  // 2. Migrate deprecated top-level `android {` (BaseAppModuleExtension) to AGP 9's
+  //    public `extensions.configure<ApplicationExtension> {` DSL.
+  if (/^android\s*\{/m.test(updated)) {
+    updated = updated.replace(/^android\s*\{/m, 'extensions.configure<ApplicationExtension> {');
   }
 
-  // 2. Insert or refresh the `signingConfigs` block right before `buildTypes {` inside `android {`.
+  const appExtPattern = /^extensions\.configure<ApplicationExtension>\s*\{/m;
+  if (!appExtPattern.test(updated)) {
+    throw new Error(
+      'Could not locate `android {` or `extensions.configure<ApplicationExtension> {` block in src-tauri/gen/android/app/build.gradle.kts.'
+    );
+  }
+
+  // 3. Insert or refresh top-level release signing credential loading & release-task guard
+  //    right before `extensions.configure<ApplicationExtension> {`.
+  updated = replaceOrInsertBlock(
+    updated,
+    SIGNING_CREDENTIALS_START,
+    SIGNING_CREDENTIALS_END,
+    RELEASE_SIGNING_CREDENTIALS_BLOCK,
+    (src, block) => {
+      const appExtMatch = appExtPattern.exec(src);
+      const idx = appExtMatch.index;
+      return `${src.slice(0, idx)}${block}\n\n${src.slice(idx)}`;
+    }
+  );
+
+  // 4. Insert or refresh the `signingConfigs` block right before `buildTypes {` inside `ApplicationExtension`.
+  //    Also upgrades any legacy single-block patch from earlier script versions.
   updated = replaceOrInsertBlock(
     updated,
     SIGNING_CONFIG_START,
@@ -141,7 +206,7 @@ export function patchAndroidBuildGradle(originalContent) {
     }
   );
 
-  // 3. Insert or refresh `signingConfig = signingConfigs.getByName("release")` inside the release buildType.
+  // 5. Insert or refresh `signingConfig = signingConfigs.getByName("release")` inside the release buildType.
   updated = replaceOrInsertBlock(
     updated,
     SIGNING_ASSIGN_START,
