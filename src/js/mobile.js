@@ -11,10 +11,18 @@ import {
 } from './api.js';
 import { createMobileBackController, EXIT_TOAST_MESSAGE } from './mobile-back-nav.js';
 import {
-  getPeriodKey,
+  formatOrdinalDay,
+  formatTaskScheduleLabel,
+  getEffectiveTaskPeriodKey,
   getRecentPeriods,
   getResetCountdown,
+  hasExplicitTaskSchedule,
+  isTaskCompletedForDate,
+  isTaskScheduledForDate,
+  normalizeDayOfMonth,
+  normalizeScheduleDays,
   WEEKDAY_NAMES,
+  WEEKDAY_SHORT,
 } from './recurrence.js';
 import {
   formatSyncTimestamp,
@@ -60,6 +68,58 @@ const RECURRENCE_META = {
   },
 };
 
+function emptyScheduleDraft() {
+  return {
+    mode: 'none', // none | weekdays | monthly
+    days: [],
+    dayOfMonth: 1,
+    reminderTime: '',
+    reminderEnabled: true,
+  };
+}
+
+function scheduleDraftFromTask(task) {
+  const days = normalizeScheduleDays(task?.scheduleDays);
+  const dom = normalizeDayOfMonth(task?.scheduleDayOfMonth);
+  return {
+    mode: days.length > 0 ? 'weekdays' : dom !== null ? 'monthly' : 'none',
+    days,
+    dayOfMonth: dom ?? 1,
+    reminderTime: task?.reminderTime || '',
+    reminderEnabled: task?.reminderEnabled !== false,
+  };
+}
+
+function schedulePayloadFromDraft(draft) {
+  const reminderTime = draft.reminderTime ? draft.reminderTime.trim() : null;
+  const reminderEnabled = draft.reminderEnabled !== false;
+  if (draft.mode === 'weekdays') {
+    return {
+      scheduleDays: normalizeScheduleDays(draft.days),
+      scheduleDayOfMonth: null,
+      scheduleRecurrence: null,
+      reminderTime,
+      reminderEnabled,
+    };
+  }
+  if (draft.mode === 'monthly') {
+    return {
+      scheduleDays: [],
+      scheduleDayOfMonth: normalizeDayOfMonth(draft.dayOfMonth) ?? 1,
+      scheduleRecurrence: 'monthly',
+      reminderTime,
+      reminderEnabled,
+    };
+  }
+  return {
+    scheduleDays: [],
+    scheduleDayOfMonth: null,
+    scheduleRecurrence: null,
+    reminderTime,
+    reminderEnabled,
+  };
+}
+
 const state = {
   notes: [],
   tasks: [],
@@ -83,12 +143,15 @@ const state = {
   openNoteId: null,
   searchQuery: '',
   notesFilter: 'all', // all | text | regular | daily | weekly | monthly
-  checklistsFilter: 'all', // all | regular | daily | weekly | monthly
+  checklistsFilter: 'all', // all | today | regular | daily | weekly | monthly
   historyRecurrence: 'daily', // daily | weekly | monthly
-  editorTaskFilter: 'all', // all | pending | completed
+  editorTaskFilter: 'all', // all | today | pending | completed
   editingTaskId: null,
+  editScheduleDraft: emptyScheduleDraft(),
   showColorDrawer: false,
   showAddDetails: false,
+  showAddSchedule: false,
+  addScheduleDraft: emptyScheduleDraft(),
   sheetKind: 'checklist',
   sheetRecurrence: 'daily',
   sheetColor: 'butter',
@@ -167,21 +230,89 @@ function formatRecurrenceLabel(note) {
   return `${note.recurrence.charAt(0).toUpperCase() + note.recurrence.slice(1)} Checklist`;
 }
 
-function getCompletedSet(note) {
+function getCompletedSet(note, now = new Date()) {
   if (note.kind !== 'checklist') return new Set();
-  if (!note.recurrence) {
-    const set = new Set();
-    for (const t of state.tasks) {
-      if (t.noteId === note.id && t.completed) set.add(t.id);
-    }
-    return set;
-  }
-  const key = getPeriodKey(note.recurrence, new Date(), state.preferences.weeklyResetDay);
   const set = new Set();
-  for (const c of state.completions) {
-    if (c.noteId === note.id && c.periodKey === key) set.add(c.taskId);
+  for (const t of state.tasks) {
+    if (
+      t.noteId === note.id &&
+      isTaskCompletedForDate(note, t, state.completions, state.preferences.weeklyResetDay, now)
+    ) {
+      set.add(t.id);
+    }
   }
   return set;
+}
+
+function renderMobileScheduleEditorHtml(scope, draft) {
+  const defaultTime = state.preferences.defaultReminderTime || '09:00';
+  const dayOptions = Array.from({ length: 31 }, (_, i) => i + 1)
+    .map(
+      (d) =>
+        `<option value="${d}" ${Number(draft.dayOfMonth) === d ? 'selected' : ''}>${formatOrdinalDay(d)} of every month</option>`
+    )
+    .join('');
+
+  return `
+    <div class="m-schedule-box" data-m-sched-scope="${scope}">
+      <div class="segmented three">
+        <button type="button" class="seg-opt ${draft.mode === 'none' ? 'active' : ''}" data-m-sched-scope="${scope}" data-m-sched-mode="none">No Schedule</button>
+        <button type="button" class="seg-opt ${draft.mode === 'weekdays' ? 'active' : ''}" data-m-sched-scope="${scope}" data-m-sched-mode="weekdays">Days</button>
+        <button type="button" class="seg-opt ${draft.mode === 'monthly' ? 'active' : ''}" data-m-sched-scope="${scope}" data-m-sched-mode="monthly">Monthly</button>
+      </div>
+      ${
+        draft.mode === 'weekdays'
+          ? `
+        <div class="m-weekday-grid">
+          ${WEEKDAY_SHORT.map(
+            (label, idx) => `
+            <button
+              type="button"
+              class="m-weekday-chip ${draft.days.includes(idx) ? 'selected' : ''}"
+              data-m-sched-scope="${scope}"
+              data-m-sched-day="${idx}"
+              aria-pressed="${draft.days.includes(idx)}"
+            >${label}</button>
+          `
+          ).join('')}
+        </div>
+      `
+          : ''
+      }
+      ${
+        draft.mode === 'monthly'
+          ? `
+        <select class="m-select" style="width: 100%;" data-m-sched-scope="${scope}" data-m-sched-dom aria-label="Monthly day">
+          ${dayOptions}
+        </select>
+      `
+          : ''
+      }
+      <div class="m-sched-reminder-row">
+        <label class="m-sched-time-label">
+          <span>Remind at</span>
+          <input
+            type="time"
+            class="m-sched-time-input"
+            data-m-sched-scope="${scope}"
+            data-m-sched-time
+            value="${escapeHtml(draft.reminderTime || '')}"
+            title="Default: ${escapeHtml(defaultTime)}"
+          />
+        </label>
+        <label class="m-sched-notify-label">
+          <input
+            type="checkbox"
+            class="m-switch"
+            data-m-sched-scope="${scope}"
+            data-m-sched-notify
+            ${draft.reminderEnabled !== false ? 'checked' : ''}
+          />
+          <span>Notify</span>
+        </label>
+      </div>
+    </div>
+  `;
 }
 
 function getNoteTasks(noteId) {
@@ -306,13 +437,15 @@ async function flushPendingEdits({ commitDraftNewTask = false } = {}) {
       const taskId = editForm.getAttribute('data-edit-task-form') || state.editingTaskId;
       const titleVal = editForm.querySelector('input[name="title"]')?.value?.trim() || '';
       const detailsVal = editForm.querySelector('input[name="details"]')?.value?.trim() || '';
+      const schedulePatch = schedulePayloadFromDraft(state.editScheduleDraft);
       const existingTask = state.tasks.find((t) => t.id === taskId);
-      if (
-        existingTask &&
-        titleVal &&
-        (titleVal !== existingTask.title || detailsVal !== (existingTask.details || ''))
-      ) {
-        await api.updateTask({ id: taskId, title: titleVal, details: detailsVal });
+      if (existingTask && titleVal) {
+        await api.updateTask({
+          id: taskId,
+          title: titleVal,
+          details: detailsVal,
+          ...schedulePatch,
+        });
         persistedAny = true;
       }
     }
@@ -329,9 +462,12 @@ async function flushPendingEdits({ commitDraftNewTask = false } = {}) {
         noteId,
         title: draftTitle,
         details: draftDetails,
+        ...schedulePayloadFromDraft(state.addScheduleDraft),
       });
       if (newTaskInput) newTaskInput.value = '';
       if (newTaskDetails) newTaskDetails.value = '';
+      state.addScheduleDraft = emptyScheduleDraft();
+      state.showAddSchedule = false;
       persistedAny = true;
     }
   }
@@ -465,8 +601,11 @@ async function openEditor(noteId) {
   state.openNoteId = noteId;
   state.editorTaskFilter = 'all';
   state.editingTaskId = null;
+  state.editScheduleDraft = emptyScheduleDraft();
   state.showColorDrawer = false;
   state.showAddDetails = false;
+  state.showAddSchedule = false;
+  state.addScheduleDraft = emptyScheduleDraft();
   render({ forceSyncEditor: true });
 }
 
@@ -478,8 +617,11 @@ async function closeEditor() {
   const targetTab = openNote ? backController.prepareEditorReturn(openNote) : state.activeTab;
   state.openNoteId = null;
   state.editingTaskId = null;
+  state.editScheduleDraft = emptyScheduleDraft();
   state.showColorDrawer = false;
   state.showAddDetails = false;
+  state.showAddSchedule = false;
+  state.addScheduleDraft = emptyScheduleDraft();
   if (targetTab === 'settings') {
     await refreshMeta();
   }
@@ -521,12 +663,21 @@ function syncChrome() {
 }
 
 function renderNoteCard(note, { inlineTasks = false } = {}) {
+  const now = new Date();
   const isChecklist = note.kind === 'checklist';
   const noteTasks = isChecklist ? getNoteTasks(note.id) : [];
-  const doneSet = isChecklist ? getCompletedSet(note) : new Set();
+  const doneSet = isChecklist ? getCompletedSet(note, now) : new Set();
   const done = noteTasks.filter((t) => doneSet.has(t.id)).length;
   const total = noteTasks.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const dueTodayPending = isChecklist
+    ? noteTasks.filter(
+        (t) =>
+          hasExplicitTaskSchedule(t) &&
+          !doneSet.has(t.id) &&
+          isTaskScheduledForDate(note.recurrence, t, now, state.preferences.weeklyResetDay)
+      ).length
+    : 0;
 
   const metaParts = [];
   if (isChecklist) {
@@ -536,8 +687,11 @@ function renderNoteCard(note, { inlineTasks = false } = {}) {
         : 'Regular'
     );
     metaParts.push(`${done}/${total} done`);
+    if (dueTodayPending > 0) {
+      metaParts.push(`${dueTodayPending} due today`);
+    }
     if (note.recurrence) {
-      metaParts.push(getResetCountdown(note.recurrence, state.preferences.weeklyResetDay, new Date()));
+      metaParts.push(getResetCountdown(note.recurrence, state.preferences.weeklyResetDay, now));
     }
   } else {
     metaParts.push('Note');
@@ -554,6 +708,7 @@ function renderNoteCard(note, { inlineTasks = false } = {}) {
           ${previewItems
             .map((t) => {
               const checked = doneSet.has(t.id);
+              const schedLabel = formatTaskScheduleLabel(t);
               return `
                 <button
                   type="button"
@@ -569,6 +724,7 @@ function renderNoteCard(note, { inlineTasks = false } = {}) {
                     }
                   </span>
                   <span class="m-inline-task-text ${checked ? 'done' : ''}">${escapeHtml(t.title)}</span>
+                  ${schedLabel ? `<span class="m-inline-sched-chip">${escapeHtml(schedLabel)}</span>` : ''}
                 </button>
               `;
             })
@@ -613,10 +769,15 @@ function bindCardEvents() {
       const noteId = btn.getAttribute('data-quick-toggle-note');
       const taskId = btn.getAttribute('data-quick-toggle-task');
       const note = state.notes.find((n) => n.id === noteId);
+      const task = state.tasks.find((t) => t.id === taskId);
       if (!note) return;
-      const periodKey = note.recurrence
-        ? getPeriodKey(note.recurrence, new Date(), state.preferences.weeklyResetDay)
-        : '';
+      const periodKey =
+        getEffectiveTaskPeriodKey(
+          note.recurrence,
+          task,
+          new Date(),
+          state.preferences.weeklyResetDay
+        ) || '';
       await api.toggleTaskCompletion(noteId, taskId, periodKey);
       await refreshData();
       await refreshHistoryStatus();
@@ -780,6 +941,12 @@ function renderChecklistsTab() {
   const checklists = state.notes
     .filter((n) => !n.archived && n.kind === 'checklist')
     .filter((n) => {
+      if (state.checklistsFilter === 'today') {
+        const nTasks = getNoteTasks(n.id);
+        return nTasks.some((t) =>
+          isTaskScheduledForDate(n.recurrence, t, now, state.preferences.weeklyResetDay)
+        );
+      }
       if (state.checklistsFilter === 'regular') return !n.recurrence;
       if (['daily', 'weekly', 'monthly'].includes(state.checklistsFilter)) {
         return n.recurrence === state.checklistsFilter;
@@ -789,6 +956,7 @@ function renderChecklistsTab() {
 
   const filters = [
     { id: 'all', label: 'All' },
+    { id: 'today', label: 'Today' },
     { id: 'regular', label: 'Regular' },
     { id: 'daily', label: 'Daily' },
     { id: 'weekly', label: 'Weekly' },
@@ -864,12 +1032,22 @@ function renderChecklistsTab() {
 }
 
 function renderEditorScreen(note) {
+  const now = new Date();
   const isChecklist = note.kind === 'checklist';
   const noteTasks = isChecklist ? getNoteTasks(note.id) : [];
-  const doneSet = isChecklist ? getCompletedSet(note) : new Set();
+  const doneSet = isChecklist ? getCompletedSet(note, now) : new Set();
   const doneCount = noteTasks.filter((t) => doneSet.has(t.id)).length;
   const totalCount = noteTasks.length;
   const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+  const hasAnySchedule = isChecklist && noteTasks.some((t) => hasExplicitTaskSchedule(t));
+  const todayTasks = isChecklist
+    ? noteTasks.filter((t) =>
+        isTaskScheduledForDate(note.recurrence, t, now, state.preferences.weeklyResetDay)
+      )
+    : [];
+  if (state.editorTaskFilter === 'today' && !hasAnySchedule) {
+    state.editorTaskFilter = 'all';
+  }
 
   let metaText = 'Sticky Note';
   if (isChecklist) {
@@ -878,7 +1056,7 @@ function renderEditorScreen(note) {
       const resetText = getResetCountdown(
         note.recurrence,
         state.preferences.weeklyResetDay,
-        new Date()
+        now
       );
       metaText = `${recCap} · ${doneCount}/${totalCount} done · ${resetText}`;
     } else {
@@ -888,6 +1066,9 @@ function renderEditorScreen(note) {
 
   const visibleTasks = noteTasks.filter((t) => {
     const isDone = doneSet.has(t.id);
+    if (state.editorTaskFilter === 'today') {
+      return isTaskScheduledForDate(note.recurrence, t, now, state.preferences.weeklyResetDay);
+    }
     if (state.editorTaskFilter === 'pending') return !isDone;
     if (state.editorTaskFilter === 'completed') return isDone;
     return true;
@@ -914,17 +1095,23 @@ function renderEditorScreen(note) {
     `
     : '';
 
+  const addDraftActive =
+    state.addScheduleDraft.mode !== 'none' || Boolean(state.addScheduleDraft.reminderTime);
+
+  const filterButtons = [
+    { id: 'all', label: `All (${totalCount})` },
+    ...(hasAnySchedule ? [{ id: 'today', label: `Today (${todayTasks.length})` }] : []),
+    { id: 'pending', label: `Pending (${totalCount - doneCount})` },
+    { id: 'completed', label: `Done (${doneCount})` },
+  ];
+
   const bodyHtml = isChecklist
     ? `
       <div class="editor-body-scroll">
         <div class="m-bar-track"><div class="m-bar-fill" style="width: ${pct}%;"></div></div>
 
-        <div class="editor-filter-row">
-          ${[
-            { id: 'all', label: `All (${totalCount})` },
-            { id: 'pending', label: `Pending (${totalCount - doneCount})` },
-            { id: 'completed', label: `Done (${doneCount})` },
-          ]
+        <div class="editor-filter-row filter-strip">
+          ${filterButtons
             .map(
               (f) => `
             <button
@@ -942,7 +1129,9 @@ function renderEditorScreen(note) {
             ? `<div class="empty-state">${
                 totalCount === 0
                   ? 'No items yet. Add your first item below.'
-                  : 'No items in this filter.'
+                  : state.editorTaskFilter === 'today'
+                    ? 'No tasks scheduled for today.'
+                    : 'No items in this filter.'
               }</div>`
             : `<div class="m-task-list">
                 ${visibleTasks
@@ -972,12 +1161,42 @@ function renderEditorScreen(note) {
                             placeholder="Optional details"
                             autocomplete="off"
                           />
+                          ${renderMobileScheduleEditorHtml('edit', state.editScheduleDraft)}
                           <div class="m-task-edit-actions">
                             <button type="button" class="m-btn m-btn-secondary" data-cancel-task-edit>Cancel</button>
                             <button type="submit" class="m-btn m-btn-primary">Save</button>
                           </div>
                         </form>
                       `;
+                    }
+
+                    const schedLabel = formatTaskScheduleLabel(task);
+                    const isDueToday =
+                      hasExplicitTaskSchedule(task) &&
+                      isTaskScheduledForDate(
+                        note.recurrence,
+                        task,
+                        now,
+                        state.preferences.weeklyResetDay
+                      );
+                    const timeLabel = task.reminderTime || '';
+                    const badgeParts = [];
+                    if (schedLabel) {
+                      badgeParts.push(
+                        `<span class="m-sched-badge ${isDueToday && !checked ? 'due-today' : ''}">${escapeHtml(schedLabel)}${
+                          timeLabel ? ` · ${escapeHtml(timeLabel)}` : ''
+                        }</span>`
+                      );
+                    } else if (timeLabel) {
+                      badgeParts.push(
+                        `<span class="m-sched-badge">Remind ${escapeHtml(timeLabel)}</span>`
+                      );
+                    }
+                    if (isDueToday && !checked) {
+                      badgeParts.push('<span class="m-today-badge">Today</span>');
+                    }
+                    if (task.reminderEnabled === false && (schedLabel || timeLabel)) {
+                      badgeParts.push('<span class="m-muted-badge">Muted</span>');
                     }
 
                     return `
@@ -1001,6 +1220,11 @@ function renderEditorScreen(note) {
                           ${
                             task.details
                               ? `<div class="m-task-details">${escapeHtml(task.details)}</div>`
+                              : ''
+                          }
+                          ${
+                            badgeParts.length > 0
+                              ? `<div class="m-task-badges">${badgeParts.join('')}</div>`
                               : ''
                           }
                         </div>
@@ -1055,6 +1279,15 @@ function renderEditorScreen(note) {
             autocomplete="off"
           />
           <button
+            id="btn-toggle-add-schedule"
+            type="button"
+            class="touch-icon-btn ${state.showAddSchedule || addDraftActive ? 'active' : ''}"
+            aria-label="Set task schedule and reminder"
+            title="Schedule & Reminder"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+          </button>
+          <button
             id="btn-toggle-add-details"
             type="button"
             class="touch-icon-btn ${state.showAddDetails ? 'active' : ''}"
@@ -1070,6 +1303,7 @@ function renderEditorScreen(note) {
             ? `<input id="editor-new-task-details" class="m-add-task-input" type="text" placeholder="Optional details or note..." autocomplete="off" />`
             : ''
         }
+        ${state.showAddSchedule ? renderMobileScheduleEditorHtml('add', state.addScheduleDraft) : ''}
       </form>
     `
     : `
@@ -1142,6 +1376,82 @@ function renderEditorScreen(note) {
       ${bodyHtml}
     </div>
   `;
+
+  const preserveEditorInputsAndRender = (focusSelector = null) => {
+    const prevAddTitle = mainEl.querySelector('#editor-new-task-input')?.value ?? '';
+    const prevAddDetails = mainEl.querySelector('#editor-new-task-details')?.value ?? '';
+    const prevEditTitle = mainEl.querySelector('[data-edit-task-form] input[name="title"]')?.value ?? null;
+    const prevEditDetails =
+      mainEl.querySelector('[data-edit-task-form] input[name="details"]')?.value ?? null;
+
+    render();
+
+    const addTitleEl = mainEl.querySelector('#editor-new-task-input');
+    if (addTitleEl) addTitleEl.value = prevAddTitle;
+    const addDetailsEl = mainEl.querySelector('#editor-new-task-details');
+    if (addDetailsEl) addDetailsEl.value = prevAddDetails;
+    if (prevEditTitle !== null) {
+      const editTitleEl = mainEl.querySelector('[data-edit-task-form] input[name="title"]');
+      if (editTitleEl) editTitleEl.value = prevEditTitle;
+    }
+    if (prevEditDetails !== null) {
+      const editDetailsEl = mainEl.querySelector('[data-edit-task-form] input[name="details"]');
+      if (editDetailsEl) editDetailsEl.value = prevEditDetails;
+    }
+    if (focusSelector) {
+      mainEl.querySelector(focusSelector)?.focus();
+    }
+  };
+
+  const getDraft = (scope) => (scope === 'edit' ? state.editScheduleDraft : state.addScheduleDraft);
+
+  mainEl.querySelectorAll('[data-m-sched-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const scope = btn.getAttribute('data-m-sched-scope');
+      const mode = btn.getAttribute('data-m-sched-mode');
+      const draft = getDraft(scope);
+      draft.mode = mode;
+      if (mode === 'weekdays' && draft.days.length === 0) {
+        draft.days = [new Date().getDay()];
+      }
+      preserveEditorInputsAndRender();
+    });
+  });
+
+  mainEl.querySelectorAll('[data-m-sched-day]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const scope = btn.getAttribute('data-m-sched-scope');
+      const day = Number(btn.getAttribute('data-m-sched-day'));
+      const draft = getDraft(scope);
+      if (draft.days.includes(day)) {
+        draft.days = draft.days.filter((d) => d !== day);
+      } else {
+        draft.days = [...draft.days, day].sort((a, b) => a - b);
+      }
+      preserveEditorInputsAndRender();
+    });
+  });
+
+  mainEl.querySelectorAll('[data-m-sched-dom]').forEach((sel) => {
+    sel.addEventListener('change', (e) => {
+      const scope = sel.getAttribute('data-m-sched-scope');
+      getDraft(scope).dayOfMonth = Number(e.target.value) || 1;
+    });
+  });
+
+  mainEl.querySelectorAll('[data-m-sched-time]').forEach((inp) => {
+    inp.addEventListener('change', (e) => {
+      const scope = inp.getAttribute('data-m-sched-scope');
+      getDraft(scope).reminderTime = e.target.value || '';
+    });
+  });
+
+  mainEl.querySelectorAll('[data-m-sched-notify]').forEach((chk) => {
+    chk.addEventListener('change', (e) => {
+      const scope = chk.getAttribute('data-m-sched-scope');
+      getDraft(scope).reminderEnabled = e.target.checked;
+    });
+  });
 
   // Bind Title autosave (debounced 500ms + flush on blur)
   const titleInput = mainEl.querySelector('#editor-title-input');
@@ -1226,9 +1536,14 @@ function renderEditorScreen(note) {
   mainEl.querySelectorAll('[data-toggle-task]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const taskId = btn.getAttribute('data-toggle-task');
-      const periodKey = note.recurrence
-        ? getPeriodKey(note.recurrence, new Date(), state.preferences.weeklyResetDay)
-        : '';
+      const task = state.tasks.find((t) => t.id === taskId);
+      const periodKey =
+        getEffectiveTaskPeriodKey(
+          note.recurrence,
+          task,
+          new Date(),
+          state.preferences.weeklyResetDay
+        ) || '';
       await api.toggleTaskCompletion(note.id, taskId, periodKey);
       await refreshData({ forceSyncEditor: true });
       await refreshHistoryStatus();
@@ -1237,7 +1552,10 @@ function renderEditorScreen(note) {
 
   mainEl.querySelectorAll('[data-edit-task]').forEach((el) => {
     el.addEventListener('click', () => {
-      state.editingTaskId = el.getAttribute('data-edit-task');
+      const taskId = el.getAttribute('data-edit-task');
+      const task = state.tasks.find((t) => t.id === taskId);
+      state.editingTaskId = taskId;
+      state.editScheduleDraft = scheduleDraftFromTask(task);
       render();
       const titleField = mainEl.querySelector('[data-edit-task-form] input[name="title"]');
       titleField?.focus();
@@ -1246,6 +1564,7 @@ function renderEditorScreen(note) {
 
   mainEl.querySelector('[data-cancel-task-edit]')?.addEventListener('click', () => {
     state.editingTaskId = null;
+    state.editScheduleDraft = emptyScheduleDraft();
     render();
   });
 
@@ -1256,8 +1575,15 @@ function renderEditorScreen(note) {
     const titleVal = form.querySelector('input[name="title"]')?.value?.trim();
     const detailsVal = form.querySelector('input[name="details"]')?.value?.trim() || '';
     if (!titleVal) return;
-    await api.updateTask({ id: taskId, title: titleVal, details: detailsVal });
+    const schedulePatch = schedulePayloadFromDraft(state.editScheduleDraft);
+    await api.updateTask({
+      id: taskId,
+      title: titleVal,
+      details: detailsVal,
+      ...schedulePatch,
+    });
     state.editingTaskId = null;
+    state.editScheduleDraft = emptyScheduleDraft();
     await refreshData({ forceSyncEditor: true });
     await refreshHistoryStatus();
   });
@@ -1289,10 +1615,12 @@ function renderEditorScreen(note) {
 
   mainEl.querySelector('#btn-toggle-add-details')?.addEventListener('click', () => {
     state.showAddDetails = !state.showAddDetails;
-    render();
-    if (state.showAddDetails) {
-      mainEl.querySelector('#editor-new-task-details')?.focus();
-    }
+    preserveEditorInputsAndRender(state.showAddDetails ? '#editor-new-task-details' : '#editor-new-task-input');
+  });
+
+  mainEl.querySelector('#btn-toggle-add-schedule')?.addEventListener('click', () => {
+    state.showAddSchedule = !state.showAddSchedule;
+    preserveEditorInputsAndRender();
   });
 
   mainEl.querySelector('#editor-add-task-form')?.addEventListener('submit', async (e) => {
@@ -1306,8 +1634,11 @@ function renderEditorScreen(note) {
       noteId: note.id,
       title: titleVal,
       details: detailsVal,
+      ...schedulePayloadFromDraft(state.addScheduleDraft),
     });
     state.showAddDetails = false;
+    state.showAddSchedule = false;
+    state.addScheduleDraft = emptyScheduleDraft();
     await refreshData({ forceSyncEditor: true });
     await refreshHistoryStatus();
     const nextField = mainEl.querySelector('#editor-new-task-input');
@@ -1450,16 +1781,32 @@ function renderSettingsTab() {
 
       <div class="m-setting-row">
         <div class="m-setting-text">
-          <div class="m-setting-label">Daily Task Notifications</div>
-          <div class="m-setting-hint">Notify when daily checklist items remain pending</div>
+          <div class="m-setting-label">Automatic Task Notifications</div>
+          <div class="m-setting-hint">Notify on Android when daily, weekday, or monthly tasks are due</div>
         </div>
         <input id="m-pref-notif" class="m-switch" type="checkbox" ${p.enableNotifications ? 'checked' : ''} />
       </div>
 
       <div class="m-setting-row">
         <div class="m-setting-text">
-          <div class="m-setting-label">Check Daily Tasks Now</div>
-          <div class="m-setting-hint">Verify pending daily items and trigger a reminder</div>
+          <div class="m-setting-label">Scheduled Task Reminders</div>
+          <div class="m-setting-hint">Alert for weekday-specific (e.g., Mon/Tue) and monthly scheduled tasks</div>
+        </div>
+        <input id="m-pref-notify-scheduled" class="m-switch" type="checkbox" ${p.notifyScheduledTasks !== false ? 'checked' : ''} />
+      </div>
+
+      <div class="m-setting-row">
+        <div class="m-setting-text">
+          <div class="m-setting-label">Default Reminder Time</div>
+          <div class="m-setting-hint">Used when a scheduled task has no custom time</div>
+        </div>
+        <input id="m-pref-default-time" class="m-select" type="time" value="${escapeHtml(p.defaultReminderTime || '09:00')}" />
+      </div>
+
+      <div class="m-setting-row">
+        <div class="m-setting-text">
+          <div class="m-setting-label">Check Due Reminders Now</div>
+          <div class="m-setting-hint">Trigger notifications for any pending tasks scheduled today</div>
         </div>
         <button id="m-btn-check-notif" type="button" class="m-btn m-btn-secondary">Check</button>
       </div>
@@ -1504,6 +1851,14 @@ function renderSettingsTab() {
           <div class="m-setting-hint">Sync changes automatically when on the same local Wi-Fi</div>
         </div>
         <input id="m-pref-auto-sync" class="m-switch" type="checkbox" ${sync.autoSyncEnabled !== false ? 'checked' : ''} />
+      </div>
+
+      <div class="m-setting-row">
+        <div class="m-setting-text">
+          <div class="m-setting-label">Background Sync &amp; Reminders</div>
+          <div class="m-setting-hint">Runs via Android WorkManager every 15 min (and after reboot) even when the app is closed. Set Android Battery to Unrestricted for best reliability.</div>
+        </div>
+        <input id="m-pref-bg-sync" class="m-switch" type="checkbox" ${p.backgroundSyncEnabled !== false ? 'checked' : ''} />
       </div>
 
       <div class="m-setting-row stacked">
@@ -1628,10 +1983,27 @@ function renderSettingsTab() {
   mainEl.querySelector('#m-pref-notif')?.addEventListener('change', (e) =>
     savePref({ enableNotifications: e.target.checked })
   );
+  mainEl.querySelector('#m-pref-notify-scheduled')?.addEventListener('change', (e) =>
+    savePref({ notifyScheduledTasks: e.target.checked })
+  );
+  mainEl.querySelector('#m-pref-default-time')?.addEventListener('change', (e) =>
+    savePref({ defaultReminderTime: e.target.value || '09:00' }, 'Default reminder time saved.')
+  );
+  mainEl.querySelector('#m-pref-bg-sync')?.addEventListener('change', (e) =>
+    savePref(
+      { backgroundSyncEnabled: e.target.checked },
+      e.target.checked ? 'Background sync enabled.' : 'Background sync paused.'
+    )
+  );
 
   mainEl.querySelector('#m-btn-check-notif')?.addEventListener('click', async () => {
-    const pending = await api.sendDailyReminder();
-    showToast(pending > 0 ? `${pending} daily task(s) still pending.` : 'All daily tasks completed.');
+    const due = await api.checkAndSendReminders(true);
+    const count = Array.isArray(due) ? due.length : 0;
+    showToast(
+      count > 0
+        ? `Sent reminder for ${count} due task${count === 1 ? '' : 's'}.`
+        : 'All tasks scheduled for today are completed.'
+    );
   });
 
   mainEl.querySelector('#m-device-name-form')?.addEventListener('submit', async (e) => {

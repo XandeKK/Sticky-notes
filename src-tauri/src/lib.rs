@@ -3,6 +3,7 @@ mod db_sync;
 mod history;
 mod models;
 mod recurrence;
+mod reminders;
 mod sync;
 mod sync_crypto;
 mod sync_transport;
@@ -28,7 +29,7 @@ use history::WindowSyncAction;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use models::{MonitorInfo, SidebarGeometrySnapshot};
 use models::{
-    AppDataPayload, AppPreferences, BackupSnapshot, CreateNoteInput, CreateTaskInput,
+    AppDataPayload, AppPreferences, BackupSnapshot, CreateNoteInput, CreateTaskInput, DueReminder,
     HistoryStatus, PlatformInfo, StickyNote, SystemInfo, TaskItem, UndoRedoResult, UpdateNoteInput,
     UpdateTaskInput,
 };
@@ -729,7 +730,26 @@ fn get_system_info(app: AppHandle, state: State<'_, AppState>) -> Result<SystemI
 }
 
 #[tauri::command]
+fn get_due_reminders(state: State<'_, AppState>) -> Result<Vec<DueReminder>, String> {
+    let guard = state.db.lock().map_err(|e| e.to_string())?;
+    reminders::collect_due_reminders(&guard, chrono::Local::now(), true)
+}
+
+#[tauri::command]
+fn check_and_send_reminders(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Vec<DueReminder>, String> {
+    reminders::check_and_dispatch_reminders(&app, &state.db, force.unwrap_or(true))
+}
+
+#[tauri::command]
 fn send_daily_reminder(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
+    let due = reminders::check_and_dispatch_reminders(&app, &state.db, true)?;
+    if !due.is_empty() {
+        return Ok(due.len() as i64);
+    }
     let (pending, enabled) = {
         let guard = state.db.lock().map_err(|e| e.to_string())?;
         let prefs = guard.get_preferences().map_err(|e| e.to_string())?;
@@ -988,6 +1008,9 @@ pub fn run() {
             // 5. Spawn all saved visible floating sticky notes directly on the Linux desktop
             windows::restore_startup_windows(&handle, &db_for_setup);
 
+            // 6. Start automatic scheduled task reminder loop (weekday, monthly, and daily notifications)
+            reminders::start_reminder_scheduler_loop(handle.clone(), Arc::clone(&db_for_setup));
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1047,6 +1070,8 @@ pub fn run() {
             export_backup,
             import_backup,
             get_system_info,
+            get_due_reminders,
+            check_and_send_reminders,
             send_daily_reminder
         ])
         .run(tauri::generate_context!())
@@ -1076,8 +1101,9 @@ pub fn run() {
                 sync: Arc::clone(&sync_manager),
             });
 
-            // Start automatic background bidirectional sync & WebSocket reconnect loop on mobile
+            // Start automatic background bidirectional sync & reminder scheduler loops on mobile
             sync_transport::start_mobile_auto_sync_loop(sync_manager);
+            reminders::start_reminder_scheduler_loop(app.handle().clone(), Arc::clone(&database));
 
             Ok(())
         })
@@ -1117,6 +1143,8 @@ pub fn run() {
             export_backup,
             import_backup,
             get_system_info,
+            get_due_reminders,
+            check_and_send_reminders,
             send_daily_reminder
         ])
         .run(tauri::generate_context!())

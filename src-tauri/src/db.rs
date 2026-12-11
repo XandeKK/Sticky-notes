@@ -4,7 +4,10 @@ use crate::models::{
     CreateTaskInput, HistoryStatus, StickyNote, TaskItem, UndoRedoResult, UpdateNoteInput,
     UpdateTaskInput,
 };
-use crate::recurrence::period_key_for_date;
+use crate::recurrence::{
+    decode_schedule_days, effective_task_recurrence, encode_schedule_days, normalize_day_of_month,
+    normalize_reminder_time, normalize_schedule_days, period_key_for_date,
+};
 use crate::sync::{
     current_platform_name, default_device_name, default_device_role, SyncStatusSummary,
     SYNC_PROTOCOL_VERSION,
@@ -191,6 +194,7 @@ impl Database {
             let _ = fs::create_dir_all(parent);
         }
         let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(INIT_SQL)?;
         let mut db = Self {
             conn,
@@ -231,9 +235,45 @@ impl Database {
                 [],
             )?;
         }
+        if !columns.iter().any(|c| c == "schedule_days") {
+            self.conn.execute(
+                "ALTER TABLE tasks ADD COLUMN schedule_days TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|c| c == "schedule_day_of_month") {
+            self.conn.execute(
+                "ALTER TABLE tasks ADD COLUMN schedule_day_of_month INTEGER",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|c| c == "schedule_recurrence") {
+            self.conn.execute(
+                "ALTER TABLE tasks ADD COLUMN schedule_recurrence TEXT",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|c| c == "reminder_time") {
+            self.conn.execute(
+                "ALTER TABLE tasks ADD COLUMN reminder_time TEXT",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|c| c == "reminder_enabled") {
+            self.conn.execute(
+                "ALTER TABLE tasks ADD COLUMN reminder_enabled INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
 
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS undo_history (
+            "CREATE TABLE IF NOT EXISTS reminder_deliveries (
+                occurrence_key TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                delivered_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS undo_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 stack TEXT NOT NULL CHECK (stack IN ('undo', 'redo')),
                 label TEXT NOT NULL,
@@ -647,6 +687,9 @@ impl Database {
     }
 
     fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskItem> {
+        let days_raw: String = row.get::<_, Option<String>>(6)?.unwrap_or_default();
+        let dom_raw: Option<i32> = row.get(7)?;
+        let dom = dom_raw.and_then(|v| u8::try_from(v).ok()).filter(|&d| (1..=31).contains(&d));
         Ok(TaskItem {
             id: row.get(0)?,
             note_id: row.get(1)?,
@@ -654,7 +697,12 @@ impl Database {
             details: row.get(3)?,
             position: row.get(4)?,
             completed: row.get::<_, i32>(5)? != 0,
-            created_at: row.get(6)?,
+            schedule_days: decode_schedule_days(&days_raw),
+            schedule_day_of_month: dom,
+            schedule_recurrence: row.get(8)?,
+            reminder_time: row.get(9)?,
+            reminder_enabled: row.get::<_, Option<i32>>(10)?.unwrap_or(1) != 0,
+            created_at: row.get(11)?,
         })
     }
 
@@ -699,7 +747,9 @@ impl Database {
     fn get_task(&self, task_id: &str) -> Result<Option<TaskItem>> {
         self.conn
             .query_row(
-                "SELECT id, note_id, title, details, position, completed, created_at
+                "SELECT id, note_id, title, details, position, completed,
+                        schedule_days, schedule_day_of_month, schedule_recurrence,
+                        reminder_time, reminder_enabled, created_at
                  FROM tasks WHERE id = ?1",
                 params![task_id],
                 Self::map_task_row,
@@ -709,7 +759,9 @@ impl Database {
 
     fn get_tasks_for_note(&self, note_id: &str) -> Result<Vec<TaskItem>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, note_id, title, details, position, completed, created_at
+            "SELECT id, note_id, title, details, position, completed,
+                    schedule_days, schedule_day_of_month, schedule_recurrence,
+                    reminder_time, reminder_enabled, created_at
              FROM tasks WHERE note_id = ?1 ORDER BY position ASC, created_at ASC",
         )?;
         let rows = stmt
@@ -757,7 +809,9 @@ impl Database {
         let notes = self.get_all_notes()?;
 
         let mut task_stmt = self.conn.prepare(
-            "SELECT id, note_id, title, details, position, completed, created_at
+            "SELECT id, note_id, title, details, position, completed,
+                    schedule_days, schedule_day_of_month, schedule_recurrence,
+                    reminder_time, reminder_enabled, created_at
              FROM tasks ORDER BY position ASC, created_at ASC",
         )?;
         let tasks = task_stmt
@@ -925,6 +979,11 @@ impl Database {
                     details: String::new(),
                     position: pos,
                     completed: false,
+                    schedule_days: Vec::new(),
+                    schedule_day_of_month: None,
+                    schedule_recurrence: None,
+                    reminder_time: None,
+                    reminder_enabled: true,
                     created_at: now.clone(),
                 });
                 pos += 1;
@@ -1138,6 +1197,12 @@ impl Database {
         )?;
         let title = input.title.trim().to_string();
         let details = input.details.unwrap_or_default().trim().to_string();
+        let schedule_days = normalize_schedule_days(input.schedule_days.as_deref().unwrap_or(&[]));
+        let schedule_day_of_month = normalize_day_of_month(input.schedule_day_of_month);
+        let schedule_recurrence = normalize_checklist_recurrence(input.schedule_recurrence);
+        let reminder_time = normalize_reminder_time(input.reminder_time.as_deref());
+        let reminder_enabled = input.reminder_enabled.unwrap_or(true);
+        let schedule_days_encoded = encode_schedule_days(&schedule_days);
 
         let task = TaskItem {
             id,
@@ -1146,20 +1211,33 @@ impl Database {
             details,
             position: next_pos,
             completed: false,
+            schedule_days,
+            schedule_day_of_month,
+            schedule_recurrence,
+            reminder_time,
+            reminder_enabled,
             created_at: now.clone(),
         };
         let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO tasks (id, note_id, title, details, position, completed, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            "INSERT INTO tasks (
+                id, note_id, title, details, position, completed,
+                schedule_days, schedule_day_of_month, schedule_recurrence,
+                reminder_time, reminder_enabled, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 task.id,
                 task.note_id,
                 task.title,
                 task.details,
                 task.position,
+                schedule_days_encoded,
+                task.schedule_day_of_month.map(|d| d as i32),
+                task.schedule_recurrence,
+                task.reminder_time,
+                task.reminder_enabled as i32,
                 task.created_at
             ],
         )?;
@@ -1192,21 +1270,63 @@ impl Database {
             .details
             .map(|d| d.trim().to_string())
             .unwrap_or_else(|| before.details.clone());
+        let next_days = match input.schedule_days {
+            Some(days) => normalize_schedule_days(&days),
+            None => before.schedule_days.clone(),
+        };
+        let next_dom = match input.schedule_day_of_month {
+            Some(opt) => normalize_day_of_month(opt),
+            None => before.schedule_day_of_month,
+        };
+        let next_rec = match input.schedule_recurrence {
+            Some(opt) => normalize_checklist_recurrence(opt),
+            None => before.schedule_recurrence.clone(),
+        };
+        let next_rem_time = match input.reminder_time {
+            Some(opt) => normalize_reminder_time(opt.as_deref()),
+            None => before.reminder_time.clone(),
+        };
+        let next_rem_enabled = input.reminder_enabled.unwrap_or(before.reminder_enabled);
 
-        if next_title == before.title && next_details == before.details {
+        if next_title == before.title
+            && next_details == before.details
+            && next_days == before.schedule_days
+            && next_dom == before.schedule_day_of_month
+            && next_rec == before.schedule_recurrence
+            && next_rem_time == before.reminder_time
+            && next_rem_enabled == before.reminder_enabled
+        {
             return Ok(());
         }
 
         let mut after = before.clone();
         after.title = next_title;
         after.details = next_details;
+        after.schedule_days = next_days;
+        after.schedule_day_of_month = next_dom;
+        after.schedule_recurrence = next_rec;
+        after.reminder_time = next_rem_time;
+        after.reminder_enabled = next_rem_enabled;
+        let encoded_days = encode_schedule_days(&after.schedule_days);
         let now = Utc::now().to_rfc3339();
         let device_id = self.device_id.clone();
 
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE tasks SET title = ?2, details = ?3 WHERE id = ?1",
-            params![after.id, after.title, after.details],
+            "UPDATE tasks
+             SET title = ?2, details = ?3, schedule_days = ?4, schedule_day_of_month = ?5,
+                 schedule_recurrence = ?6, reminder_time = ?7, reminder_enabled = ?8
+             WHERE id = ?1",
+            params![
+                after.id,
+                after.title,
+                after.details,
+                encoded_days,
+                after.schedule_day_of_month.map(|d| d as i32),
+                after.schedule_recurrence,
+                after.reminder_time,
+                after.reminder_enabled as i32
+            ],
         )?;
         tx.execute(
             "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
@@ -1314,8 +1434,11 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let device_id = self.device_id.clone();
 
-        // Non-recurring Regular Checklist
-        if note.kind == "checklist" && note.recurrence.is_none() {
+        let effective_rec = effective_task_recurrence(note.recurrence.as_deref(), &task)
+            .map(|s| s.to_string());
+
+        // Non-recurring Regular Checklist item (neither checklist nor task has a recurrence/schedule)
+        if note.kind == "checklist" && effective_rec.is_none() {
             let before_completed = task.completed;
             let after_completed = !before_completed;
             let label = if after_completed {
@@ -1348,8 +1471,15 @@ impl Database {
             return Ok(after_completed);
         }
 
-        // Recurring Checklist (daily / weekly / monthly)
-        let recurrence = note.recurrence.unwrap_or_else(|| "daily".to_string());
+        // Recurring Checklist or Per-Task Scheduled Item (daily / weekly / monthly)
+        let recurrence = effective_rec.unwrap_or_else(|| "daily".to_string());
+        let resolved_period_key = if period_key.trim().is_empty() {
+            let prefs = self.get_preferences().unwrap_or_default();
+            period_key_for_date(&recurrence, Local::now().date_naive(), prefs.weekly_reset_day)
+        } else {
+            period_key.to_string()
+        };
+        let period_key = resolved_period_key.as_str();
         let existing: Option<CompletionRecord> = self
             .conn
             .query_row(
@@ -1503,9 +1633,13 @@ impl Database {
         record_sync_upsert_on_conn(tx, device_id, "note", &note.id, now)?;
 
         for task in &snapshot.tasks {
+            let encoded_days = encode_schedule_days(&task.schedule_days);
             tx.execute(
-                "INSERT OR REPLACE INTO tasks (id, note_id, title, details, position, completed, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT OR REPLACE INTO tasks (
+                    id, note_id, title, details, position, completed,
+                    schedule_days, schedule_day_of_month, schedule_recurrence,
+                    reminder_time, reminder_enabled, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     task.id,
                     task.note_id,
@@ -1513,6 +1647,11 @@ impl Database {
                     task.details,
                     task.position,
                     task.completed as i32,
+                    encoded_days,
+                    task.schedule_day_of_month.map(|d| d as i32),
+                    task.schedule_recurrence,
+                    task.reminder_time,
+                    task.reminder_enabled as i32,
                     task.created_at
                 ],
             )?;
@@ -1626,9 +1765,13 @@ impl Database {
                     record_sync_tombstone_on_conn(tx, device_id, "task", &task.id, &now)?;
                     tx.execute("DELETE FROM tasks WHERE id = ?1", params![task.id])?;
                 } else {
+                    let encoded_days = encode_schedule_days(&task.schedule_days);
                     tx.execute(
-                        "INSERT OR REPLACE INTO tasks (id, note_id, title, details, position, completed, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        "INSERT OR REPLACE INTO tasks (
+                            id, note_id, title, details, position, completed,
+                            schedule_days, schedule_day_of_month, schedule_recurrence,
+                            reminder_time, reminder_enabled, created_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                         params![
                             task.id,
                             task.note_id,
@@ -1636,6 +1779,11 @@ impl Database {
                             task.details,
                             task.position,
                             task.completed as i32,
+                            encoded_days,
+                            task.schedule_day_of_month.map(|d| d as i32),
+                            task.schedule_recurrence,
+                            task.reminder_time,
+                            task.reminder_enabled as i32,
                             task.created_at
                         ],
                     )?;
@@ -1648,9 +1796,13 @@ impl Database {
             }
             HistoryAction::DeleteTask { task, completions } => {
                 if is_undo {
+                    let encoded_days = encode_schedule_days(&task.schedule_days);
                     tx.execute(
-                        "INSERT OR REPLACE INTO tasks (id, note_id, title, details, position, completed, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        "INSERT OR REPLACE INTO tasks (
+                            id, note_id, title, details, position, completed,
+                            schedule_days, schedule_day_of_month, schedule_recurrence,
+                            reminder_time, reminder_enabled, created_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                         params![
                             task.id,
                             task.note_id,
@@ -1658,6 +1810,11 @@ impl Database {
                             task.details,
                             task.position,
                             task.completed as i32,
+                            encoded_days,
+                            task.schedule_day_of_month.map(|d| d as i32),
+                            task.schedule_recurrence,
+                            task.reminder_time,
+                            task.reminder_enabled as i32,
                             task.created_at
                         ],
                     )?;
@@ -1693,9 +1850,22 @@ impl Database {
             }
             HistoryAction::UpdateTask { before, after } => {
                 let target = if is_undo { before } else { after };
+                let encoded_days = encode_schedule_days(&target.schedule_days);
                 tx.execute(
-                    "UPDATE tasks SET title = ?2, details = ?3 WHERE id = ?1",
-                    params![target.id, target.title, target.details],
+                    "UPDATE tasks
+                     SET title = ?2, details = ?3, schedule_days = ?4, schedule_day_of_month = ?5,
+                         schedule_recurrence = ?6, reminder_time = ?7, reminder_enabled = ?8
+                     WHERE id = ?1",
+                    params![
+                        target.id,
+                        target.title,
+                        target.details,
+                        encoded_days,
+                        target.schedule_day_of_month.map(|d| d as i32),
+                        target.schedule_recurrence,
+                        target.reminder_time,
+                        target.reminder_enabled as i32
+                    ],
                 )?;
                 tx.execute(
                     "UPDATE notes SET updated_at = ?2 WHERE id = ?1",
@@ -1853,6 +2023,38 @@ impl Database {
         self.execute_history_step(false)
     }
 
+    pub fn is_reminder_delivered(&self, occurrence_key: &str) -> Result<bool> {
+        let found: Option<i32> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM reminder_deliveries WHERE occurrence_key = ?1",
+                params![occurrence_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn mark_reminder_delivered(&self, occurrence_key: &str, task_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO reminder_deliveries (occurrence_key, task_id, delivered_at)
+             VALUES (?1, ?2, ?3)",
+            params![occurrence_key, task_id, now],
+        )?;
+        // Keep reminder delivery history compact (most recent 500 delivered reminders)
+        let _ = self.conn.execute(
+            "DELETE FROM reminder_deliveries
+             WHERE occurrence_key NOT IN (
+                 SELECT occurrence_key FROM reminder_deliveries
+                 ORDER BY delivered_at DESC
+                 LIMIT 500
+             )",
+            [],
+        );
+        Ok(())
+    }
+
     pub fn count_pending_daily_tasks(&self, daily_period_key: &str) -> Result<i64> {
         let total: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM tasks t
@@ -1926,9 +2128,13 @@ impl Database {
         }
 
         for task in &backup.tasks {
+            let encoded_days = encode_schedule_days(&task.schedule_days);
             tx.execute(
-                "INSERT INTO tasks (id, note_id, title, details, position, completed, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO tasks (
+                    id, note_id, title, details, position, completed,
+                    schedule_days, schedule_day_of_month, schedule_recurrence,
+                    reminder_time, reminder_enabled, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     task.id,
                     task.note_id,
@@ -1936,6 +2142,11 @@ impl Database {
                     task.details,
                     task.position,
                     task.completed as i32,
+                    encoded_days,
+                    task.schedule_day_of_month.map(|d| d as i32),
+                    task.schedule_recurrence,
+                    task.reminder_time,
+                    task.reminder_enabled as i32,
                     task.created_at
                 ],
             )?;

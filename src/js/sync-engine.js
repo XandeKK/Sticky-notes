@@ -52,12 +52,20 @@ export function notesContentEqual(a, b) {
 
 export function tasksContentEqual(a, b) {
   if (!a || !b) return false;
+  const daysA = JSON.stringify(Array.isArray(a.scheduleDays) ? a.scheduleDays : []);
+  const daysB = JSON.stringify(Array.isArray(b.scheduleDays) ? b.scheduleDays : []);
   return (
     a.noteId === b.noteId &&
     a.title === b.title &&
     (a.details || '') === (b.details || '') &&
     Number(a.position) === Number(b.position) &&
-    Boolean(a.completed) === Boolean(b.completed)
+    Boolean(a.completed) === Boolean(b.completed) &&
+    daysA === daysB &&
+    (a.scheduleDayOfMonth ?? null) === (b.scheduleDayOfMonth ?? null) &&
+    (a.scheduleRecurrence || null) === (b.scheduleRecurrence || null) &&
+    (a.reminderTime || null) === (b.reminderTime || null) &&
+    (a.reminderEnabled !== undefined ? Boolean(a.reminderEnabled) : true) ===
+      (b.reminderEnabled !== undefined ? Boolean(b.reminderEnabled) : true)
   );
 }
 
@@ -139,6 +147,11 @@ function summarizeTask(task) {
     details: task.details || '',
     position: Number(task.position || 0),
     completed: Boolean(task.completed),
+    scheduleDays: Array.isArray(task.scheduleDays) ? task.scheduleDays : [],
+    scheduleDayOfMonth: task.scheduleDayOfMonth ?? null,
+    scheduleRecurrence: task.scheduleRecurrence || null,
+    reminderTime: task.reminderTime || null,
+    reminderEnabled: task.reminderEnabled !== undefined ? Boolean(task.reminderEnabled) : true,
     createdAt: task.createdAt,
   };
 }
@@ -787,6 +800,11 @@ export class DeviceSyncStore {
       details: task.details || '',
       position: Number(task.position || 0),
       completed: Boolean(task.completed),
+      scheduleDays: Array.isArray(task.scheduleDays) ? [...task.scheduleDays] : [],
+      scheduleDayOfMonth: task.scheduleDayOfMonth ?? null,
+      scheduleRecurrence: task.scheduleRecurrence || null,
+      reminderTime: task.reminderTime || null,
+      reminderEnabled: task.reminderEnabled !== undefined ? Boolean(task.reminderEnabled) : true,
       createdAt: now,
     };
     this.tasks.set(record.id, record);

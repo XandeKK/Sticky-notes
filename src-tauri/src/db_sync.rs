@@ -1,5 +1,6 @@
 use crate::db::{next_change_seq_on_conn, record_sync_tombstone_on_conn, record_sync_upsert_on_conn, Database};
 use crate::models::{CompletionRecord, StickyNote, TaskItem};
+use crate::recurrence::{decode_schedule_days, encode_schedule_days};
 use crate::sync::{
     notes_content_equal, tasks_content_equal, validate_dataset_snapshot, ConflictResolutionChoice,
     DeltaApplyOutcome, InitialSyncStrategy, ManualMergeFields, PersistedSyncConflict,
@@ -1558,7 +1559,9 @@ fn map_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<StickyNote> {
 
 fn read_tasks_from_conn(conn: &Connection) -> Result<Vec<TaskItem>> {
     let mut stmt = conn.prepare(
-        "SELECT id, note_id, title, details, position, completed, created_at
+        "SELECT id, note_id, title, details, position, completed,
+                schedule_days, schedule_day_of_month, schedule_recurrence,
+                reminder_time, reminder_enabled, created_at
          FROM tasks ORDER BY note_id ASC, position ASC, created_at ASC",
     )?;
     let rows = stmt
@@ -1569,7 +1572,9 @@ fn read_tasks_from_conn(conn: &Connection) -> Result<Vec<TaskItem>> {
 
 fn read_single_task(conn: &Connection, id: &str) -> Result<Option<TaskItem>> {
     conn.query_row(
-        "SELECT id, note_id, title, details, position, completed, created_at
+        "SELECT id, note_id, title, details, position, completed,
+                schedule_days, schedule_day_of_month, schedule_recurrence,
+                reminder_time, reminder_enabled, created_at
          FROM tasks WHERE id = ?1",
         params![id],
         map_task,
@@ -1578,6 +1583,11 @@ fn read_single_task(conn: &Connection, id: &str) -> Result<Option<TaskItem>> {
 }
 
 fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskItem> {
+    let days_raw: String = row.get::<_, Option<String>>(6)?.unwrap_or_default();
+    let dom_raw: Option<i32> = row.get(7)?;
+    let dom = dom_raw
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&d| (1..=31).contains(&d));
     Ok(TaskItem {
         id: row.get(0)?,
         note_id: row.get(1)?,
@@ -1585,7 +1595,12 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskItem> {
         details: row.get(3)?,
         position: row.get(4)?,
         completed: row.get::<_, i32>(5)? != 0,
-        created_at: row.get(6)?,
+        schedule_days: decode_schedule_days(&days_raw),
+        schedule_day_of_month: dom,
+        schedule_recurrence: row.get(8)?,
+        reminder_time: row.get(9)?,
+        reminder_enabled: row.get::<_, Option<i32>>(10)?.unwrap_or(1) != 0,
+        created_at: row.get(11)?,
     })
 }
 
@@ -1704,9 +1719,13 @@ fn upsert_note_on_tx(conn: &Connection, n: &StickyNote) -> Result<()> {
 }
 
 fn insert_task_on_tx(conn: &Connection, t: &TaskItem) -> Result<()> {
+    let encoded_days = encode_schedule_days(&t.schedule_days);
     conn.execute(
-        "INSERT INTO tasks (id, note_id, title, details, position, completed, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO tasks (
+            id, note_id, title, details, position, completed,
+            schedule_days, schedule_day_of_month, schedule_recurrence,
+            reminder_time, reminder_enabled, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             t.id,
             t.note_id,
@@ -1714,6 +1733,11 @@ fn insert_task_on_tx(conn: &Connection, t: &TaskItem) -> Result<()> {
             t.details,
             t.position,
             t.completed as i32,
+            encoded_days,
+            t.schedule_day_of_month.map(|d| d as i32),
+            t.schedule_recurrence,
+            t.reminder_time,
+            t.reminder_enabled as i32,
             t.created_at
         ],
     )?;
@@ -1721,15 +1745,24 @@ fn insert_task_on_tx(conn: &Connection, t: &TaskItem) -> Result<()> {
 }
 
 fn upsert_task_on_tx(conn: &Connection, t: &TaskItem) -> Result<()> {
+    let encoded_days = encode_schedule_days(&t.schedule_days);
     conn.execute(
-        "INSERT INTO tasks (id, note_id, title, details, position, completed, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO tasks (
+            id, note_id, title, details, position, completed,
+            schedule_days, schedule_day_of_month, schedule_recurrence,
+            reminder_time, reminder_enabled, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
             note_id = excluded.note_id,
             title = excluded.title,
             details = excluded.details,
             position = excluded.position,
-            completed = excluded.completed",
+            completed = excluded.completed,
+            schedule_days = excluded.schedule_days,
+            schedule_day_of_month = excluded.schedule_day_of_month,
+            schedule_recurrence = excluded.schedule_recurrence,
+            reminder_time = excluded.reminder_time,
+            reminder_enabled = excluded.reminder_enabled",
         params![
             t.id,
             t.note_id,
@@ -1737,6 +1770,11 @@ fn upsert_task_on_tx(conn: &Connection, t: &TaskItem) -> Result<()> {
             t.details,
             t.position,
             t.completed as i32,
+            encoded_days,
+            t.schedule_day_of_month.map(|d| d as i32),
+            t.schedule_recurrence,
+            t.reminder_time,
+            t.reminder_enabled as i32,
             t.created_at
         ],
     )?;

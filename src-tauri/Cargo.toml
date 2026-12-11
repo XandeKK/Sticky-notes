@@ -48,6 +48,10 @@ raw-window-handle = "0.6"
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
+# Android-only JNI bridge for native WorkManager background sync & scheduled reminders
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
 [profile.release]
 panic = "abort"
 codegen-units = 1

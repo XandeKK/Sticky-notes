@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 fn default_true() -> bool {
     true
@@ -14,6 +14,12 @@ fn default_weekly_reset_day() -> u32 {
 }
 fn default_global_shortcut() -> String {
     "Ctrl+Alt+N".to_string()
+}
+fn default_reminder_time() -> String {
+    "09:00".to_string()
+}
+fn default_background_sync_interval_mins() -> u32 {
+    15
 }
 fn default_sidebar_position() -> String {
     "right".to_string()
@@ -44,6 +50,18 @@ fn default_sidebar_auto_hide_delay_ms() -> u64 {
 }
 fn default_sidebar_opacity() -> f64 {
     0.94
+}
+
+/// Deserializes a JSON field into `Option<Option<T>>` so that:
+/// - Omitted key -> `None` (leave unchanged in PATCH update)
+/// - Explicit `null` -> `Some(None)` (clear field)
+/// - Explicit value -> `Some(Some(val))` (update field)
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +97,21 @@ pub struct TaskItem {
     pub position: i32,
     #[serde(default)]
     pub completed: bool,
+    /// Optional specific weekdays (0 = Sunday, 1 = Monday, ..., 6 = Saturday).
+    #[serde(default)]
+    pub schedule_days: Vec<u8>,
+    /// Optional day of month (1..=31) for monthly recurring tasks (e.g. haircut on the 1st/15th).
+    #[serde(default)]
+    pub schedule_day_of_month: Option<u8>,
+    /// Optional per-task recurrence override ("daily" | "weekly" | "monthly").
+    #[serde(default)]
+    pub schedule_recurrence: Option<String>,
+    /// Optional local 24-hour reminder time in "HH:MM" format (e.g., "09:00", "18:30").
+    #[serde(default)]
+    pub reminder_time: Option<String>,
+    /// Whether notifications/reminders are enabled for this task.
+    #[serde(default = "default_true")]
+    pub reminder_enabled: bool,
     pub created_at: String,
 }
 
@@ -105,8 +138,16 @@ pub struct AppPreferences {
     pub start_minimized: bool,
     #[serde(default = "default_false")]
     pub launch_at_login: bool,
-    #[serde(default = "default_false")]
+    #[serde(default = "default_true")]
     pub enable_notifications: bool,
+    #[serde(default = "default_reminder_time")]
+    pub default_reminder_time: String, // "HH:MM" 24-hour local time
+    #[serde(default = "default_true")]
+    pub notify_scheduled_tasks: bool,
+    #[serde(default = "default_true")]
+    pub background_sync_enabled: bool,
+    #[serde(default = "default_background_sync_interval_mins")]
+    pub background_sync_interval_mins: u32,
     #[serde(default = "default_false")]
     pub default_always_on_top: bool,
     #[serde(default = "default_true")]
@@ -152,7 +193,11 @@ impl Default for AppPreferences {
             weekly_reset_day: default_weekly_reset_day(),
             start_minimized: false,
             launch_at_login: false,
-            enable_notifications: false,
+            enable_notifications: true,
+            default_reminder_time: default_reminder_time(),
+            notify_scheduled_tasks: true,
+            background_sync_enabled: true,
+            background_sync_interval_mins: default_background_sync_interval_mins(),
             default_always_on_top: false,
             window_transparency: true,
             global_shortcut: default_global_shortcut(),
@@ -220,20 +265,64 @@ pub struct UpdateNoteInput {
     pub opacity: Option<f64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTaskInput {
     pub note_id: String,
     pub title: String,
     pub details: Option<String>,
+    #[serde(default)]
+    pub schedule_days: Option<Vec<u8>>,
+    #[serde(default)]
+    pub schedule_day_of_month: Option<u8>,
+    #[serde(default)]
+    pub schedule_recurrence: Option<String>,
+    #[serde(default)]
+    pub reminder_time: Option<String>,
+    #[serde(default)]
+    pub reminder_enabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateTaskInput {
     pub id: String,
     pub title: Option<String>,
     pub details: Option<String>,
+    #[serde(default)]
+    pub schedule_days: Option<Vec<u8>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub schedule_day_of_month: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub schedule_recurrence: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub reminder_time: Option<Option<String>>,
+    #[serde(default)]
+    pub reminder_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DueReminder {
+    pub occurrence_key: String,
+    pub task_id: String,
+    pub note_id: String,
+    pub note_title: String,
+    pub task_title: String,
+    pub schedule_label: String,
+    pub reminder_time: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncOutcome {
+    pub synced: bool,
+    pub sync_error: Option<String>,
+    pub pushed_count: usize,
+    pub pulled_added: usize,
+    pub pulled_updated: usize,
+    pub pulled_deleted: usize,
+    pub reminders: Vec<DueReminder>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -310,4 +399,3 @@ pub struct PlatformInfo {
     pub supports_system_tray: bool,
     pub supports_global_shortcut: bool,
 }
-

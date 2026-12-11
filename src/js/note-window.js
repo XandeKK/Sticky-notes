@@ -1,8 +1,73 @@
 import { api, onAppEvent, startNativeWindowDrag } from './api.js';
-import { getPeriodKey, getResetCountdown } from './recurrence.js';
+import {
+  formatOrdinalDay,
+  formatTaskScheduleLabel,
+  getEffectiveTaskPeriodKey,
+  getResetCountdown,
+  hasExplicitTaskSchedule,
+  isTaskCompletedForDate,
+  isTaskScheduledForDate,
+  normalizeDayOfMonth,
+  normalizeScheduleDays,
+  WEEKDAY_SHORT,
+} from './recurrence.js';
 
 const params = new URLSearchParams(window.location.search);
 const noteId = params.get('id');
+
+function emptyScheduleDraft() {
+  return {
+    mode: 'none', // none | weekdays | monthly
+    days: [],
+    dayOfMonth: 1,
+    reminderTime: '',
+    reminderEnabled: true,
+  };
+}
+
+function scheduleDraftFromTask(task) {
+  const days = normalizeScheduleDays(task?.scheduleDays);
+  const dom = normalizeDayOfMonth(task?.scheduleDayOfMonth);
+  return {
+    mode: days.length > 0 ? 'weekdays' : dom !== null ? 'monthly' : 'none',
+    days,
+    dayOfMonth: dom ?? 1,
+    reminderTime: task?.reminderTime || '',
+    reminderEnabled: task?.reminderEnabled !== false,
+  };
+}
+
+function schedulePayloadFromDraft(draft) {
+  const reminderTime = draft.reminderTime ? draft.reminderTime.trim() : null;
+  const reminderEnabled = draft.reminderEnabled !== false;
+  if (draft.mode === 'weekdays') {
+    const days = normalizeScheduleDays(draft.days);
+    return {
+      scheduleDays: days,
+      scheduleDayOfMonth: null,
+      scheduleRecurrence: null,
+      reminderTime,
+      reminderEnabled,
+    };
+  }
+  if (draft.mode === 'monthly') {
+    const dom = normalizeDayOfMonth(draft.dayOfMonth) ?? 1;
+    return {
+      scheduleDays: [],
+      scheduleDayOfMonth: dom,
+      scheduleRecurrence: 'monthly',
+      reminderTime,
+      reminderEnabled,
+    };
+  }
+  return {
+    scheduleDays: [],
+    scheduleDayOfMonth: null,
+    scheduleRecurrence: null,
+    reminderTime,
+    reminderEnabled,
+  };
+}
 
 const state = {
   note: null,
@@ -12,10 +77,14 @@ const state = {
     theme: 'light',
     weeklyResetDay: 1,
     windowTransparency: true,
+    defaultReminderTime: '09:00',
   },
-  filter: 'all', // all | pending | completed
+  filter: 'all', // all | today | pending | completed
   editingTaskId: null,
+  editScheduleDraft: emptyScheduleDraft(),
   showDetailsInput: false,
+  showAddSchedule: false,
+  addScheduleDraft: emptyScheduleDraft(),
   draggedTaskId: null,
   historyStatus: {
     canUndo: false,
@@ -150,24 +219,97 @@ async function performRedo() {
   }
 }
 
-function getCompletedTaskIds() {
+function getCompletedTaskIds(now = new Date()) {
   if (!state.note || state.note.kind !== 'checklist') {
     return new Set();
   }
-  // Regular (non-recurring) checklists store permanent completion on each task
-  if (!state.note.recurrence) {
-    const set = new Set();
-    for (const t of state.tasks) {
-      if (t.completed) set.add(t.id);
-    }
-    return set;
-  }
-  const key = getPeriodKey(state.note.recurrence, new Date(), state.preferences.weeklyResetDay);
   const set = new Set();
-  for (const c of state.completions) {
-    if (c.noteId === state.note.id && c.periodKey === key) set.add(c.taskId);
+  for (const t of state.tasks) {
+    if (
+      isTaskCompletedForDate(
+        state.note,
+        t,
+        state.completions,
+        state.preferences.weeklyResetDay,
+        now
+      )
+    ) {
+      set.add(t.id);
+    }
   }
   return set;
+}
+
+function renderScheduleEditorHtml(scope, draft) {
+  const defaultTime = state.preferences.defaultReminderTime || '09:00';
+  const dayOptions = Array.from({ length: 31 }, (_, i) => i + 1)
+    .map(
+      (d) =>
+        `<option value="${d}" ${Number(draft.dayOfMonth) === d ? 'selected' : ''}>${formatOrdinalDay(d)} of every month</option>`
+    )
+    .join('');
+
+  return `
+    <div class="task-schedule-box" data-schedule-scope="${scope}">
+      <div class="schedule-mode-row">
+        <button type="button" class="sched-mode-btn ${draft.mode === 'none' ? 'active' : ''}" data-sched-scope="${scope}" data-sched-mode="none">No Schedule</button>
+        <button type="button" class="sched-mode-btn ${draft.mode === 'weekdays' ? 'active' : ''}" data-sched-scope="${scope}" data-sched-mode="weekdays">Specific Days</button>
+        <button type="button" class="sched-mode-btn ${draft.mode === 'monthly' ? 'active' : ''}" data-sched-scope="${scope}" data-sched-mode="monthly">Monthly</button>
+      </div>
+      ${
+        draft.mode === 'weekdays'
+          ? `
+        <div class="weekday-chip-row">
+          ${WEEKDAY_SHORT.map(
+            (label, idx) => `
+            <button
+              type="button"
+              class="weekday-chip ${draft.days.includes(idx) ? 'selected' : ''}"
+              data-sched-scope="${scope}"
+              data-sched-day="${idx}"
+              aria-pressed="${draft.days.includes(idx)}"
+            >${label}</button>
+          `
+          ).join('')}
+        </div>
+      `
+          : ''
+      }
+      ${
+        draft.mode === 'monthly'
+          ? `
+        <div class="schedule-month-row">
+          <select class="schedule-select" data-sched-scope="${scope}" data-sched-dom aria-label="Day of month">
+            ${dayOptions}
+          </select>
+        </div>
+      `
+          : ''
+      }
+      <div class="schedule-reminder-row">
+        <label class="schedule-time-label">
+          <span>Remind at</span>
+          <input
+            type="time"
+            class="schedule-time-input"
+            data-sched-scope="${scope}"
+            data-sched-time
+            value="${escapeHtml(draft.reminderTime || '')}"
+            title="Leave blank to use default (${escapeHtml(defaultTime)})"
+          />
+        </label>
+        <label class="schedule-notify-label">
+          <input
+            type="checkbox"
+            data-sched-scope="${scope}"
+            data-sched-notify
+            ${draft.reminderEnabled !== false ? 'checked' : ''}
+          />
+          <span>Notify</span>
+        </label>
+      </div>
+    </div>
+  `;
 }
 
 function applyWindowChrome(forceSyncInputs = false) {
@@ -200,13 +342,22 @@ function applyWindowChrome(forceSyncInputs = false) {
 }
 
 function renderChecklistBody() {
+  const now = new Date();
   const note = state.note;
   const sortedTasks = [...state.tasks].sort((a, b) => a.position - b.position);
-  const completedIds = getCompletedTaskIds();
+  const completedIds = getCompletedTaskIds(now);
   const total = sortedTasks.length;
   const done = sortedTasks.filter((t) => completedIds.has(t.id)).length;
   const pending = total - done;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+
+  const hasAnySchedule = sortedTasks.some((t) => hasExplicitTaskSchedule(t));
+  const todayTasks = sortedTasks.filter((t) =>
+    isTaskScheduledForDate(note.recurrence, t, now, state.preferences.weeklyResetDay)
+  );
+  if (state.filter === 'today' && !hasAnySchedule) {
+    state.filter = 'all';
+  }
 
   const isRecurring = Boolean(note.recurrence);
   let metaSummaryHtml;
@@ -217,7 +368,7 @@ function renderChecklistBody() {
         : note.recurrence === 'monthly'
           ? 'Monthly'
           : 'Daily';
-    const countdown = getResetCountdown(note.recurrence, state.preferences.weeklyResetDay);
+    const countdown = getResetCountdown(note.recurrence, state.preferences.weeklyResetDay, now);
     metaSummaryHtml = `${recLabel} · <strong class="tabular">${done}/${total}</strong> · ${escapeHtml(countdown)}`;
   } else {
     metaSummaryHtml = `Regular Checklist · <strong class="tabular">${done}/${total}</strong>`;
@@ -225,6 +376,9 @@ function renderChecklistBody() {
 
   const visibleTasks = sortedTasks.filter((t) => {
     const isDone = completedIds.has(t.id);
+    if (state.filter === 'today') {
+      return isTaskScheduledForDate(note.recurrence, t, now, state.preferences.weeklyResetDay);
+    }
     if (state.filter === 'pending') return !isDone;
     if (state.filter === 'completed') return isDone;
     return true;
@@ -235,11 +389,13 @@ function renderChecklistBody() {
       ? `<div class="empty-tasks">${
           total === 0
             ? 'No tasks yet. Add your first task below.'
-            : state.filter === 'pending'
-              ? isRecurring
-                ? 'All tasks completed for this period.'
-                : 'All tasks completed.'
-              : 'No completed tasks yet.'
+            : state.filter === 'today'
+              ? 'No tasks scheduled for today.'
+              : state.filter === 'pending'
+                ? isRecurring
+                  ? 'All tasks completed for this period.'
+                  : 'All tasks completed.'
+                : 'No completed tasks yet.'
         }</div>`
       : visibleTasks
           .map((task) => {
@@ -250,6 +406,7 @@ function renderChecklistBody() {
                   <div class="task-edit-box">
                     <input class="task-edit-input" data-edit-title type="text" value="${escapeHtml(task.title)}" />
                     <input class="task-edit-input" data-edit-details type="text" value="${escapeHtml(task.details || '')}" placeholder="Optional details..." />
+                    ${renderScheduleEditorHtml('edit', state.editScheduleDraft)}
                     <div class="task-edit-actions">
                       <button type="button" class="btn btn-ghost" style="padding: 3px 7px; font-size: 11px;" data-cancel-edit>Cancel</button>
                       <button type="button" class="btn btn-primary" style="padding: 3px 9px; font-size: 11px;" data-save-edit="${escapeHtml(task.id)}">Save</button>
@@ -257,6 +414,30 @@ function renderChecklistBody() {
                   </div>
                 </div>
               `;
+            }
+
+            const schedLabel = formatTaskScheduleLabel(task);
+            const isDueToday =
+              hasExplicitTaskSchedule(task) &&
+              isTaskScheduledForDate(note.recurrence, task, now, state.preferences.weeklyResetDay);
+            const timeLabel = task.reminderTime || '';
+            const metaBadges = [];
+            if (schedLabel) {
+              metaBadges.push(
+                `<span class="task-sched-tag ${isDueToday && !isDone ? 'due-today' : ''}">${escapeHtml(schedLabel)}${
+                  timeLabel ? ` · ${escapeHtml(timeLabel)}` : ''
+                }</span>`
+              );
+            } else if (timeLabel) {
+              metaBadges.push(
+                `<span class="task-sched-tag">Remind ${escapeHtml(timeLabel)}</span>`
+              );
+            }
+            if (isDueToday && !isDone) {
+              metaBadges.push('<span class="task-today-tag">Today</span>');
+            }
+            if (task.reminderEnabled === false && (schedLabel || timeLabel)) {
+              metaBadges.push('<span class="task-muted-tag">Muted</span>');
             }
 
             return `
@@ -268,9 +449,10 @@ function renderChecklistBody() {
                 <div class="task-body">
                   <div class="task-title ${isDone ? 'done' : ''}" data-toggle-task="${escapeHtml(task.id)}">${escapeHtml(task.title)}</div>
                   ${task.details ? `<div class="task-details">${escapeHtml(task.details)}</div>` : ''}
+                  ${metaBadges.length > 0 ? `<div class="task-meta-row">${metaBadges.join('')}</div>` : ''}
                 </div>
                 <div class="task-actions">
-                  <button type="button" class="task-mini-btn" data-edit-task="${escapeHtml(task.id)}" title="Edit task" aria-label="Edit task">
+                  <button type="button" class="task-mini-btn" data-edit-task="${escapeHtml(task.id)}" title="Edit task & schedule" aria-label="Edit task and schedule">
                     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
                   </button>
                   <button type="button" class="task-mini-btn delete" data-delete-task="${escapeHtml(task.id)}" title="Delete task" aria-label="Delete task">
@@ -281,6 +463,9 @@ function renderChecklistBody() {
             `;
           })
           .join('');
+
+  const addDraftActive =
+    state.addScheduleDraft.mode !== 'none' || Boolean(state.addScheduleDraft.reminderTime);
 
   bodyContainerEl.innerHTML = `
     <div class="note-progress-bar">
@@ -294,6 +479,11 @@ function renderChecklistBody() {
     <div class="checklist-filters">
       <div class="filter-pills">
         <button type="button" class="filter-tab ${state.filter === 'all' ? 'active' : ''}" data-filter="all">All (${total})</button>
+        ${
+          hasAnySchedule
+            ? `<button type="button" class="filter-tab ${state.filter === 'today' ? 'active' : ''}" data-filter="today">Today (${todayTasks.length})</button>`
+            : ''
+        }
         <button type="button" class="filter-tab ${state.filter === 'pending' ? 'active' : ''}" data-filter="pending">Pending (${pending})</button>
         <button type="button" class="filter-tab ${state.filter === 'completed' ? 'active' : ''}" data-filter="completed">Done (${done})</button>
       </div>
@@ -306,6 +496,7 @@ function renderChecklistBody() {
     <form id="add-task-form" class="add-task-form">
       <div class="add-task-row">
         <input id="new-task-title" class="add-task-input" type="text" placeholder="+ Add a task..." aria-label="New task title" />
+        <button id="toggle-schedule-btn" type="button" class="text-action ${state.showAddSchedule || addDraftActive ? 'active-link' : ''}" style="font-size: 11px;" title="Set specific days, monthly day, or reminder time">Schedule</button>
         <button id="toggle-details-btn" type="button" class="text-action" style="font-size: 11px;">${state.showDetailsInput ? 'Hide' : '+ Details'}</button>
         <button type="submit" class="btn btn-primary" style="padding: 4px 9px; font-size: 11.5px;">Add</button>
       </div>
@@ -314,8 +505,86 @@ function renderChecklistBody() {
           ? '<input id="new-task-details" class="add-details-input" type="text" placeholder="Optional task notes or context..." />'
           : ''
       }
+      ${state.showAddSchedule ? renderScheduleEditorHtml('add', state.addScheduleDraft) : ''}
     </form>
   `;
+
+  // Preserve transient typed values when toggling schedule sub-controls
+  const preserveInputsAndRender = (focusSelector = null) => {
+    const prevAddTitle = bodyContainerEl.querySelector('#new-task-title')?.value ?? '';
+    const prevAddDetails = bodyContainerEl.querySelector('#new-task-details')?.value ?? '';
+    const prevEditTitle = bodyContainerEl.querySelector('[data-edit-title]')?.value ?? null;
+    const prevEditDetails = bodyContainerEl.querySelector('[data-edit-details]')?.value ?? null;
+
+    renderBody();
+
+    const addTitleEl = bodyContainerEl.querySelector('#new-task-title');
+    if (addTitleEl) addTitleEl.value = prevAddTitle;
+    const addDetailsEl = bodyContainerEl.querySelector('#new-task-details');
+    if (addDetailsEl) addDetailsEl.value = prevAddDetails;
+    if (prevEditTitle !== null) {
+      const editTitleEl = bodyContainerEl.querySelector('[data-edit-title]');
+      if (editTitleEl) editTitleEl.value = prevEditTitle;
+    }
+    if (prevEditDetails !== null) {
+      const editDetailsEl = bodyContainerEl.querySelector('[data-edit-details]');
+      if (editDetailsEl) editDetailsEl.value = prevEditDetails;
+    }
+    if (focusSelector) {
+      bodyContainerEl.querySelector(focusSelector)?.focus();
+    }
+  };
+
+  // Bind schedule editor controls for both Add and Edit scopes
+  const getDraft = (scope) => (scope === 'edit' ? state.editScheduleDraft : state.addScheduleDraft);
+
+  bodyContainerEl.querySelectorAll('[data-sched-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const scope = btn.getAttribute('data-sched-scope');
+      const mode = btn.getAttribute('data-sched-mode');
+      const draft = getDraft(scope);
+      draft.mode = mode;
+      if (mode === 'weekdays' && draft.days.length === 0) {
+        draft.days = [new Date().getDay()];
+      }
+      preserveInputsAndRender();
+    });
+  });
+
+  bodyContainerEl.querySelectorAll('[data-sched-day]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const scope = btn.getAttribute('data-sched-scope');
+      const day = Number(btn.getAttribute('data-sched-day'));
+      const draft = getDraft(scope);
+      if (draft.days.includes(day)) {
+        draft.days = draft.days.filter((d) => d !== day);
+      } else {
+        draft.days = [...draft.days, day].sort((a, b) => a - b);
+      }
+      preserveInputsAndRender();
+    });
+  });
+
+  bodyContainerEl.querySelectorAll('[data-sched-dom]').forEach((sel) => {
+    sel.addEventListener('change', (e) => {
+      const scope = sel.getAttribute('data-sched-scope');
+      getDraft(scope).dayOfMonth = Number(e.target.value) || 1;
+    });
+  });
+
+  bodyContainerEl.querySelectorAll('[data-sched-time]').forEach((inp) => {
+    inp.addEventListener('change', (e) => {
+      const scope = inp.getAttribute('data-sched-scope');
+      getDraft(scope).reminderTime = e.target.value || '';
+    });
+  });
+
+  bodyContainerEl.querySelectorAll('[data-sched-notify]').forEach((chk) => {
+    chk.addEventListener('change', (e) => {
+      const scope = chk.getAttribute('data-sched-scope');
+      getDraft(scope).reminderEnabled = e.target.checked;
+    });
+  });
 
   // Filter tabs
   bodyContainerEl.querySelectorAll('[data-filter]').forEach((btn) => {
@@ -325,13 +594,18 @@ function renderChecklistBody() {
     });
   });
 
-  // Toggle task completion (regular permanent state OR recurring local period)
+  // Toggle task completion using each task's effective cadence
   bodyContainerEl.querySelectorAll('[data-toggle-task]').forEach((el) => {
     el.addEventListener('click', async () => {
       const taskId = el.getAttribute('data-toggle-task');
-      const periodKey = state.note.recurrence
-        ? getPeriodKey(state.note.recurrence, new Date(), state.preferences.weeklyResetDay)
-        : '';
+      const task = state.tasks.find((t) => t.id === taskId);
+      const periodKey =
+        getEffectiveTaskPeriodKey(
+          state.note.recurrence,
+          task,
+          new Date(),
+          state.preferences.weeklyResetDay
+        ) || '';
       await api.toggleTaskCompletion(state.note.id, taskId, periodKey);
       await loadNoteData();
     });
@@ -340,7 +614,10 @@ function renderChecklistBody() {
   // Edit task
   bodyContainerEl.querySelectorAll('[data-edit-task]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.editingTaskId = btn.getAttribute('data-edit-task');
+      const taskId = btn.getAttribute('data-edit-task');
+      const task = state.tasks.find((t) => t.id === taskId);
+      state.editingTaskId = taskId;
+      state.editScheduleDraft = scheduleDraftFromTask(task);
       renderBody();
       bodyContainerEl.querySelector('[data-edit-title]')?.focus();
     });
@@ -348,15 +625,23 @@ function renderChecklistBody() {
 
   const cancelTaskEdit = () => {
     state.editingTaskId = null;
+    state.editScheduleDraft = emptyScheduleDraft();
     renderBody();
   };
 
   const commitTaskEdit = async (taskId) => {
     const titleVal = bodyContainerEl.querySelector('[data-edit-title]')?.value || '';
     const detailsVal = bodyContainerEl.querySelector('[data-edit-details]')?.value || '';
+    const schedulePatch = schedulePayloadFromDraft(state.editScheduleDraft);
     state.editingTaskId = null;
+    state.editScheduleDraft = emptyScheduleDraft();
     if (titleVal.trim()) {
-      await api.updateTask({ id: taskId, title: titleVal.trim(), details: detailsVal.trim() });
+      await api.updateTask({
+        id: taskId,
+        title: titleVal.trim(),
+        details: detailsVal.trim(),
+        ...schedulePatch,
+      });
       await loadNoteData();
     } else {
       renderBody();
@@ -427,16 +712,15 @@ function renderChecklistBody() {
     });
   });
 
-  // Add task form
+  // Add task form toggles
   bodyContainerEl.querySelector('#toggle-details-btn')?.addEventListener('click', () => {
     state.showDetailsInput = !state.showDetailsInput;
-    const prevTitle = bodyContainerEl.querySelector('#new-task-title')?.value || '';
-    renderBody();
-    const input = bodyContainerEl.querySelector('#new-task-title');
-    if (input) {
-      input.value = prevTitle;
-      input.focus();
-    }
+    preserveInputsAndRender('#new-task-title');
+  });
+
+  bodyContainerEl.querySelector('#toggle-schedule-btn')?.addEventListener('click', () => {
+    state.showAddSchedule = !state.showAddSchedule;
+    preserveInputsAndRender('#new-task-title');
   });
 
   bodyContainerEl.querySelector('#add-task-form')?.addEventListener('submit', async (e) => {
@@ -445,12 +729,16 @@ function renderChecklistBody() {
     const detailsEl = bodyContainerEl.querySelector('#new-task-details');
     const title = (titleEl?.value || '').trim();
     if (!title) return;
+    const schedulePayload = schedulePayloadFromDraft(state.addScheduleDraft);
     await api.createTask({
       noteId: state.note.id,
       title,
       details: (detailsEl?.value || '').trim(),
+      ...schedulePayload,
     });
     state.showDetailsInput = false;
+    state.showAddSchedule = false;
+    state.addScheduleDraft = emptyScheduleDraft();
     await loadNoteData();
   });
 }
@@ -653,13 +941,13 @@ window.addEventListener('beforeunload', () => {
     loadNoteData(true);
   });
 
-  // Automatic local midnight rollover check (only affects recurring checklists)
+  // Automatic local midnight rollover check (covers both recurring notes and scheduled tasks)
   let lastDay = new Date().toDateString();
   setInterval(() => {
     const today = new Date().toDateString();
     if (today !== lastDay) {
       lastDay = today;
-      if (state.note?.kind === 'checklist' && state.note?.recurrence) {
+      if (state.note?.kind === 'checklist') {
         renderBody();
       }
     }

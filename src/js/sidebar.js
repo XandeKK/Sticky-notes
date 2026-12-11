@@ -1,6 +1,6 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api, DEFAULT_PREFERENCES, isNativeTauri, onAppEvent } from './api.js';
-import { getPeriodKey } from './recurrence.js';
+import { isTaskCompletedForDate } from './recurrence.js';
 
 /**
  * Single authoritative sidebar state shared across hover detection, viewport sync,
@@ -443,17 +443,15 @@ const HoverManager = {
 
 function getCompletedSet(note) {
   if (note.kind !== 'checklist') return new Set();
-  if (!note.recurrence) {
-    const set = new Set();
-    for (const t of state.tasks) {
-      if (t.noteId === note.id && t.completed) set.add(t.id);
-    }
-    return set;
-  }
-  const key = getPeriodKey(note.recurrence, new Date(), state.preferences.weeklyResetDay);
+  const now = new Date();
   const set = new Set();
-  for (const c of state.completions) {
-    if (c.noteId === note.id && c.periodKey === key) set.add(c.taskId);
+  for (const t of state.tasks) {
+    if (
+      t.noteId === note.id &&
+      isTaskCompletedForDate(note, t, state.completions, state.preferences.weeklyResetDay, now)
+    ) {
+      set.add(t.id);
+    }
   }
   return set;
 }

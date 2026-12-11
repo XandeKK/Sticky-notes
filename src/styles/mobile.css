@@ -1175,3 +1175,128 @@ body.keyboard-open .mobile-fab-bar {
   opacity: 1;
   transform: translateY(0);
 }
+
+/* Task Schedule Badges & Touch-Friendly Schedule Picker */
+.m-inline-sched-chip {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: rgba(15, 23, 42, 0.06);
+  padding: 2px 6px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+:root[data-theme="dark"] .m-inline-sched-chip {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.m-task-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.m-sched-badge,
+.m-today-badge,
+.m-muted-badge {
+  font-size: 11.5px;
+  line-height: 1.25;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-weight: 500;
+}
+
+.m-sched-badge {
+  background: rgba(15, 23, 42, 0.07);
+  color: var(--text-secondary);
+}
+
+:root[data-theme="dark"] .m-sched-badge {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.m-sched-badge.due-today {
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
+}
+
+:root[data-theme="dark"] .m-sched-badge.due-today {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+}
+
+.m-today-badge {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.m-muted-badge {
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+.m-schedule-box {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px;
+  border-radius: 11px;
+  background: var(--bg-window);
+  border: 1px solid var(--border-hairline);
+}
+
+.m-weekday-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+}
+
+.m-weekday-chip {
+  min-height: 38px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.m-weekday-chip.selected {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.m-sched-reminder-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.m-sched-time-label,
+.m-sched-notify-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.m-sched-time-input {
+  min-height: 38px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  font-size: 13.5px;
+  color: var(--text-primary);
+}

@@ -526,6 +526,7 @@ mod tests {
             note_id: reg.id.clone(),
             title: "Charger".into(),
             details: Some("USB-C 65W".into()),
+            ..Default::default()
         })
         .unwrap();
         phone
@@ -533,6 +534,7 @@ mod tests {
                 note_id: reg.id.clone(),
                 title: "Headphones".into(),
                 details: Some("ANC".into()),
+                ..Default::default()
             })
             .unwrap();
 
@@ -544,6 +546,7 @@ mod tests {
             id: passport_id.clone(),
             title: Some("Passport + Visa".into()),
             details: Some("Check expiry".into()),
+            ..Default::default()
         })
         .unwrap();
 

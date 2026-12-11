@@ -29,10 +29,21 @@ CREATE TABLE IF NOT EXISTS tasks (
     details TEXT NOT NULL DEFAULT '',
     position INTEGER NOT NULL DEFAULT 0,
     completed INTEGER NOT NULL DEFAULT 0,
+    schedule_days TEXT NOT NULL DEFAULT '',
+    schedule_day_of_month INTEGER,
+    schedule_recurrence TEXT CHECK (schedule_recurrence IN ('daily', 'weekly', 'monthly') OR schedule_recurrence IS NULL),
+    reminder_time TEXT,
+    reminder_enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_note_position ON tasks(note_id, position);
+
+CREATE TABLE IF NOT EXISTS reminder_deliveries (
+    occurrence_key TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    delivered_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS task_completions (
     id TEXT PRIMARY KEY,

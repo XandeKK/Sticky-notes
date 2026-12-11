@@ -1,8 +1,10 @@
 import { api, DEFAULT_PREFERENCES, onAppEvent } from './api.js';
 import {
-  getPeriodKey,
   getRecentPeriods,
   getResetCountdown,
+  hasExplicitTaskSchedule,
+  isTaskCompletedForDate,
+  isTaskScheduledForDate,
   WEEKDAY_NAMES,
 } from './recurrence.js';
 import {
@@ -169,20 +171,16 @@ function applyTheme() {
   );
 }
 
-function getCompletedSet(note) {
+function getCompletedSet(note, now = new Date()) {
   if (note.kind !== 'checklist') return new Set();
-  // Regular (non-recurring) checklists persist completion directly on each task
-  if (!note.recurrence) {
-    const set = new Set();
-    for (const t of state.tasks) {
-      if (t.noteId === note.id && t.completed) set.add(t.id);
-    }
-    return set;
-  }
-  const key = getPeriodKey(note.recurrence, new Date(), state.preferences.weeklyResetDay);
   const set = new Set();
-  for (const c of state.completions) {
-    if (c.noteId === note.id && c.periodKey === key) set.add(c.taskId);
+  for (const t of state.tasks) {
+    if (
+      t.noteId === note.id &&
+      isTaskCompletedForDate(note, t, state.completions, state.preferences.weeklyResetDay, now)
+    ) {
+      set.add(t.id);
+    }
   }
   return set;
 }
@@ -293,16 +291,26 @@ function renderNotesTab() {
             .map((note) => {
               const isChecklist = note.kind === 'checklist';
               const noteTasks = isChecklist ? state.tasks.filter((t) => t.noteId === note.id) : [];
-              const doneSet = isChecklist ? getCompletedSet(note) : new Set();
+              const doneSet = isChecklist ? getCompletedSet(note, now) : new Set();
               const done = noteTasks.filter((t) => doneSet.has(t.id)).length;
               const total = noteTasks.length;
               const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+              const dueTodayPending = isChecklist
+                ? noteTasks.filter(
+                    (t) =>
+                      hasExplicitTaskSchedule(t) &&
+                      !doneSet.has(t.id) &&
+                      isTaskScheduledForDate(note.recurrence, t, now, state.preferences.weeklyResetDay)
+                  ).length
+                : 0;
 
-              const recLabel = isChecklist
+              const recBase = isChecklist
                 ? note.recurrence
                   ? `${note.recurrence.charAt(0).toUpperCase() + note.recurrence.slice(1)} · ${done}/${total} done`
                   : `Regular Checklist · ${done}/${total} done`
                 : 'Plain note';
+              const recLabel =
+                dueTodayPending > 0 ? `${recBase} · ${dueTodayPending} due today` : recBase;
               const statusLabel = note.isHidden ? 'Hidden' : note.alwaysOnTop ? 'On desktop · On top' : 'On desktop';
 
               return `
@@ -861,12 +869,32 @@ function renderSettingsTab() {
 
           <div class="settings-row">
             <div class="settings-row-text">
-              <div class="settings-label">Daily Incomplete Task Notifications</div>
-              <div class="settings-hint">Send native Linux desktop notifications for pending daily tasks</div>
+              <div class="settings-label">Automatic Task Notifications</div>
+              <div class="settings-hint">Send native Linux notifications automatically for due daily, weekday, and monthly tasks</div>
             </div>
             <div class="settings-control">
-              <button id="btn-test-notif" type="button" class="btn btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Check Now</button>
+              <button id="btn-test-notif" type="button" class="btn btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Check Due Now</button>
               <input id="pref-notif" type="checkbox" ${p.enableNotifications ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Scheduled Task Reminders</div>
+              <div class="settings-hint">Notify for weekday-specific (e.g., Monday/Tuesday) and monthly scheduled checklist items</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-notify-scheduled" type="checkbox" ${p.notifyScheduledTasks !== false ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <div class="settings-label">Default Reminder Time</div>
+              <div class="settings-hint">Local clock time used when a scheduled task does not specify a custom reminder time</div>
+            </div>
+            <div class="settings-control">
+              <input id="pref-default-reminder-time" class="filter-select" type="time" value="${escapeHtml(p.defaultReminderTime || '09:00')}" />
             </div>
           </div>
 
@@ -983,7 +1011,7 @@ function renderSettingsTab() {
               <div class="settings-row">
                 <div class="settings-row-text">
                   <div class="settings-label">Automatic Background Sync</div>
-                  <div class="settings-hint">Automatically notify and synchronize paired mobile devices over your local network</div>
+                  <div class="settings-hint">Keep this Linux LAN server listening so your paired Android phone syncs automatically in the background (every 15 min) without opening the phone app</div>
                 </div>
                 <div class="settings-control">
                   <input id="pref-auto-sync" type="checkbox" ${sync.autoSyncEnabled !== false ? 'checked' : ''} />
@@ -1183,10 +1211,21 @@ function renderSettingsTab() {
   mainEl.querySelector('#pref-notif')?.addEventListener('change', (e) =>
     savePrefPatch({ enableNotifications: e.target.checked })
   );
+  mainEl.querySelector('#pref-notify-scheduled')?.addEventListener('change', (e) =>
+    savePrefPatch({ notifyScheduledTasks: e.target.checked })
+  );
+  mainEl.querySelector('#pref-default-reminder-time')?.addEventListener('change', (e) =>
+    savePrefPatch({ defaultReminderTime: e.target.value || '09:00' }, 'Default reminder time updated.')
+  );
 
   mainEl.querySelector('#btn-test-notif')?.addEventListener('click', async () => {
-    const pending = await api.sendDailyReminder();
-    showToast(pending > 0 ? `${pending} daily task(s) still pending.` : 'All daily tasks completed.');
+    const due = await api.checkAndSendReminders(true);
+    const count = Array.isArray(due) ? due.length : 0;
+    showToast(
+      count > 0
+        ? `Sent reminder for ${count} due task${count === 1 ? '' : 's'}.`
+        : 'All tasks scheduled for today are completed.'
+    );
   });
 
   // Synchronization settings controls

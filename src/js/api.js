@@ -6,6 +6,14 @@ import { exit as exitTauriApp, onBackButtonPress } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  evaluateDueReminders,
+  getEffectiveTaskPeriodKey,
+  getEffectiveTaskRecurrence,
+  normalizeDayOfMonth,
+  normalizeReminderTime,
+  normalizeScheduleDays,
+} from './recurrence.js';
 
 export function isNativeTauri() {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
@@ -111,7 +119,11 @@ export const DEFAULT_PREFERENCES = {
   weeklyResetDay: 1,
   startMinimized: false,
   launchAtLogin: false,
-  enableNotifications: false,
+  enableNotifications: true,
+  defaultReminderTime: '09:00',
+  notifyScheduledTasks: true,
+  backgroundSyncEnabled: true,
+  backgroundSyncIntervalMins: 15,
   defaultAlwaysOnTop: false,
   windowTransparency: true,
   globalShortcut: 'Ctrl+Alt+N',
@@ -253,7 +265,15 @@ function readFallback() {
       const parsed = JSON.parse(raw);
       return {
         ...parsed,
-        tasks: (parsed.tasks || []).map((t) => ({ completed: false, ...t })),
+        tasks: (parsed.tasks || []).map((t) => ({
+          completed: false,
+          scheduleDays: [],
+          scheduleDayOfMonth: null,
+          scheduleRecurrence: null,
+          reminderTime: null,
+          reminderEnabled: true,
+          ...t,
+        })),
         preferences: { ...DEFAULT_PREFERENCES, ...(parsed.preferences || {}) },
       };
     }
@@ -475,6 +495,11 @@ export const api = {
       details: (input.details || '').trim(),
       position: noteTasks.length,
       completed: false,
+      scheduleDays: normalizeScheduleDays(input.scheduleDays),
+      scheduleDayOfMonth: normalizeDayOfMonth(input.scheduleDayOfMonth),
+      scheduleRecurrence: normalizeRecurrence(input.scheduleRecurrence),
+      reminderTime: normalizeReminderTime(input.reminderTime),
+      reminderEnabled: input.reminderEnabled !== false,
       createdAt: new Date().toISOString(),
     };
     state.tasks.push(task);
@@ -490,10 +515,48 @@ export const api = {
     if (!t) return;
     const nextTitle = input.title !== undefined && input.title.trim() ? input.title.trim() : t.title;
     const nextDetails = input.details !== undefined ? input.details.trim() : t.details;
-    if (nextTitle === t.title && nextDetails === t.details) return;
+    const nextDays =
+      input.scheduleDays !== undefined
+        ? normalizeScheduleDays(input.scheduleDays)
+        : normalizeScheduleDays(t.scheduleDays);
+    const nextDom =
+      input.scheduleDayOfMonth !== undefined
+        ? normalizeDayOfMonth(input.scheduleDayOfMonth)
+        : normalizeDayOfMonth(t.scheduleDayOfMonth);
+    const nextRec =
+      input.scheduleRecurrence !== undefined
+        ? normalizeRecurrence(input.scheduleRecurrence)
+        : normalizeRecurrence(t.scheduleRecurrence);
+    const nextTime =
+      input.reminderTime !== undefined
+        ? normalizeReminderTime(input.reminderTime)
+        : normalizeReminderTime(t.reminderTime);
+    const nextRemEnabled =
+      input.reminderEnabled !== undefined
+        ? Boolean(input.reminderEnabled)
+        : t.reminderEnabled !== false;
+
+    const sameDays =
+      JSON.stringify(nextDays) === JSON.stringify(normalizeScheduleDays(t.scheduleDays));
+    if (
+      nextTitle === t.title &&
+      nextDetails === t.details &&
+      sameDays &&
+      nextDom === normalizeDayOfMonth(t.scheduleDayOfMonth) &&
+      nextRec === normalizeRecurrence(t.scheduleRecurrence) &&
+      nextTime === normalizeReminderTime(t.reminderTime) &&
+      nextRemEnabled === (t.reminderEnabled !== false)
+    ) {
+      return;
+    }
     const before = cloneDataSlice(state);
     t.title = nextTitle;
     t.details = nextDetails;
+    t.scheduleDays = nextDays;
+    t.scheduleDayOfMonth = nextDom;
+    t.scheduleRecurrence = nextRec;
+    t.reminderTime = nextTime;
+    t.reminderEnabled = nextRemEnabled;
     writeFallback(state);
     recordFallbackHistory('Edit checklist item', t.noteId, before, state);
   },
@@ -540,16 +603,28 @@ export const api = {
     if (!note || !task) return false;
     const before = cloneDataSlice(state);
 
-    // Regular (non-recurring) checklist
-    if (note.kind === 'checklist' && !note.recurrence) {
+    const effectiveRec = getEffectiveTaskRecurrence(note.recurrence, task);
+    const effectiveKey =
+      periodKey ||
+      getEffectiveTaskPeriodKey(
+        note.recurrence,
+        task,
+        new Date(),
+        state.preferences?.weeklyResetDay ?? 1
+      );
+
+    // Regular (non-recurring) task with no schedule cadence
+    if (!effectiveRec || !effectiveKey) {
       task.completed = !task.completed;
       writeFallback(state);
       recordFallbackHistory(task.completed ? 'Check item' : 'Uncheck item', noteId, before, state);
       return task.completed;
     }
 
-    // Recurring checklist
-    const idx = state.completions.findIndex((c) => c.taskId === taskId && c.periodKey === periodKey);
+    // Recurring checklist or scheduled task
+    const idx = state.completions.findIndex(
+      (c) => c.taskId === taskId && c.periodKey === effectiveKey
+    );
     if (idx >= 0) {
       state.completions.splice(idx, 1);
       writeFallback(state);
@@ -557,11 +632,11 @@ export const api = {
       return false;
     }
     state.completions.push({
-      id: `cmp-${taskId}-${periodKey}`,
+      id: `cmp-${taskId}-${effectiveKey}`,
       taskId,
       noteId,
-      recurrence: note.recurrence || 'daily',
-      periodKey,
+      recurrence: effectiveRec,
+      periodKey: effectiveKey,
       taskTitleSnapshot: task.title || 'Task',
       completedAt: new Date().toISOString(),
     });
@@ -818,7 +893,28 @@ export const api = {
 
   async sendDailyReminder() {
     if (isNativeTauri()) return invoke('send_daily_reminder');
-    return 0;
+    const due = evaluateDueReminders(readFallback(), new Date(), new Set(), { force: true });
+    return due.length;
+  },
+
+  async getDueReminders() {
+    if (isNativeTauri()) return invoke('get_due_reminders');
+    return evaluateDueReminders(readFallback(), new Date(), new Set(), { force: true });
+  },
+
+  async checkAndSendReminders(force = true) {
+    if (isNativeTauri()) return invoke('check_and_send_reminders', { force: Boolean(force) });
+    const due = evaluateDueReminders(readFallback(), new Date(), new Set(), { force: Boolean(force) });
+    if (due.length > 0 && typeof window !== 'undefined' && 'Notification' in window) {
+      if (Notification.permission === 'granted') {
+        const summary = due
+          .slice(0, 3)
+          .map((d) => `${d.taskTitle} (${d.scheduleLabel})`)
+          .join(', ');
+        new Notification('Smart Sticky Notes', { body: summary });
+      }
+    }
+    return due;
   },
 
   async getPlatformInfo() {

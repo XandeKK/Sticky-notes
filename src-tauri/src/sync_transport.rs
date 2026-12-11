@@ -2134,3 +2134,201 @@ fn record_failed_history(
         });
     }
 }
+
+/// Headless (AppHandle-free) background sync + scheduled reminder evaluation.
+/// Invoked natively on Android by WorkManager (`BackgroundSyncWorker` -> JNI bridge) even when
+/// the user has NOT manually opened the Smart Sticky Notes app (or after device reboot).
+///
+/// 1. Opens the private SQLite database at `db_path`.
+/// 2. If background sync is enabled and a paired LAN server is configured & reachable, runs one
+///    authenticated ChaCha20-Poly1305 incremental delta sync cycle with a short LAN timeout.
+/// 3. Evaluates all due scheduled task reminders (weekday-specific, monthly, and daily tasks)
+///    and marks them delivered in `reminder_deliveries` so Android posts each notification once.
+#[allow(dead_code)]
+pub async fn run_headless_background_sync_and_reminders(
+    db_path: std::path::PathBuf,
+) -> Result<crate::models::BackgroundSyncOutcome, String> {
+    let mut db = Database::open_at_path(db_path).map_err(|e| e.to_string())?;
+    let prefs = db.get_preferences().unwrap_or_default();
+
+    let mut outcome = crate::models::BackgroundSyncOutcome {
+        synced: false,
+        sync_error: None,
+        pushed_count: 0,
+        pulled_added: 0,
+        pulled_updated: 0,
+        pulled_deleted: 0,
+        reminders: Vec::new(),
+    };
+
+    if prefs.background_sync_enabled {
+        let ready_peer = db
+            .list_sync_peers()
+            .ok()
+            .and_then(|peers| {
+                peers.into_iter().find(|p| {
+                    p.revoked_at.is_none()
+                        && p.initial_sync_completed
+                        && p.peer_host.is_some()
+                })
+            });
+
+        if let Some(peer_info) = ready_peer {
+            match run_single_headless_delta(&mut db, &peer_info.peer_device_id).await {
+                Ok((pushed, added, updated, deleted)) => {
+                    outcome.synced = true;
+                    outcome.pushed_count = pushed;
+                    outcome.pulled_added = added;
+                    outcome.pulled_updated = updated;
+                    outcome.pulled_deleted = deleted;
+                }
+                Err(err) => {
+                    // Graceful offline behavior: keep sync_error informational and still check local reminders
+                    outcome.sync_error = Some(err);
+                }
+            }
+        }
+    }
+
+    // Always evaluate due scheduled reminders (including any newly pulled tasks from PC!)
+    outcome.reminders =
+        crate::reminders::collect_and_mark_due_reminders(&db, chrono::Local::now())
+            .unwrap_or_default();
+
+    Ok(outcome)
+}
+
+#[allow(dead_code)]
+async fn run_single_headless_delta(
+    db: &mut Database,
+    peer_device_id: &str,
+) -> Result<(usize, usize, usize, usize), String> {
+    let started_at = Utc::now().to_rfc3339();
+    let (local_id, local_name, _, _) = db.local_device_identity().map_err(|e| e.to_string())?;
+    let peer = db
+        .get_peer_credentials(peer_device_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Paired device not found.".to_string())?;
+
+    if peer.revoked_at.is_some() || !peer.initial_sync_completed {
+        return Err("Peer not eligible for background delta sync.".to_string());
+    }
+
+    let host = peer
+        .peer_host
+        .as_deref()
+        .ok_or_else(|| "Paired peer host unavailable.".to_string())?;
+    let port = peer.peer_port.unwrap_or(DEFAULT_SYNC_PORT);
+    let token = peer
+        .auth_token_client
+        .as_deref()
+        .ok_or_else(|| "Missing client bearer token.".to_string())?;
+    let valid_host = validate_lan_host(host)?;
+
+    let (last_pushed_seq, last_pulled_seq) = db
+        .get_peer_cursors(&peer.peer_device_id)
+        .map_err(|e| e.to_string())?;
+    let (local_latest_seq, local_changes) = db
+        .collect_delta_changes_since(&peer.peer_device_id, last_pushed_seq)
+        .map_err(|e| e.to_string())?;
+    let pushed_count = local_changes.len();
+
+    let delta_req = DeltaSyncRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        sender_device_id: local_id.clone(),
+        sender_device_name: local_name.clone(),
+        last_received_remote_seq: last_pulled_seq,
+        sender_latest_seq: local_latest_seq,
+        changes: local_changes,
+    };
+
+    let enc = encrypt_envelope(
+        &peer.shared_secret_b64,
+        SYNC_PROTOCOL_VERSION,
+        &local_id,
+        &peer.peer_device_id,
+        "/api/sync/delta",
+        &delta_req,
+    )?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let url = format!("http://{}:{}/api/sync/delta", valid_host, port);
+    let resp = client
+        .post(&url)
+        .header("X-Device-Id", &local_id)
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&enc)
+        .send()
+        .await
+        .map_err(|e| format!("LAN server unreachable in background: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Background sync HTTP status {}", resp.status()));
+    }
+
+    let enc_resp: EncryptedEnvelope = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid background sync response: {}", e))?;
+    let delta_resp: DeltaSyncResponse = decrypt_envelope(
+        &peer.shared_secret_b64,
+        &peer.peer_device_id,
+        &local_id,
+        "/api/sync/delta",
+        &enc_resp,
+        None,
+    )?;
+
+    let apply_outcome = db.apply_delta_changes(&peer.peer_device_id, &delta_resp.changes)?;
+    let acked_local = delta_resp.ack_client_seq.max(last_pushed_seq);
+    let status_str = if !apply_outcome.conflicts.is_empty() {
+        "resolving_conflicts"
+    } else {
+        "up_to_date"
+    };
+    let _ = db.update_peer_cursors(
+        &peer.peer_device_id,
+        &peer.peer_name,
+        acked_local,
+        delta_resp.server_latest_seq,
+        status_str,
+    );
+    let _ = db.mark_pushed_and_prune_tombstones(acked_local);
+
+    if pushed_count > 0
+        || apply_outcome.added > 0
+        || apply_outcome.updated > 0
+        || apply_outcome.deleted > 0
+        || !apply_outcome.conflicts.is_empty()
+    {
+        let _ = db.record_sync_history(&SyncHistoryEntry {
+            id: format!("sh-{}", Uuid::new_v4().simple()),
+            started_at,
+            completed_at: Utc::now().to_rfc3339(),
+            source_device_id: local_id,
+            source_device_name: local_name,
+            target_device_id: peer.peer_device_id,
+            target_device_name: peer.peer_name,
+            sync_type: "incremental_background".to_string(),
+            added_count: apply_outcome.added + delta_resp.applied_added,
+            updated_count: apply_outcome.updated + delta_resp.applied_updated,
+            deleted_count: apply_outcome.deleted + delta_resp.applied_deleted,
+            resolved_conflicts: 0,
+            status: "success".to_string(),
+            error_message: None,
+        });
+    }
+
+    Ok((
+        pushed_count,
+        apply_outcome.added,
+        apply_outcome.updated,
+        apply_outcome.deleted,
+    ))
+}
+

@@ -521,6 +521,11 @@ pub fn tasks_content_equal(a: &TaskItem, b: &TaskItem) -> bool {
         && a.details == b.details
         && a.position == b.position
         && a.completed == b.completed
+        && a.schedule_days == b.schedule_days
+        && a.schedule_day_of_month == b.schedule_day_of_month
+        && a.schedule_recurrence == b.schedule_recurrence
+        && a.reminder_time == b.reminder_time
+        && a.reminder_enabled == b.reminder_enabled
 }
 
 fn meta_map(snapshot: &SyncDatasetSnapshot, entity_type: &str) -> HashMap<String, SyncEntityMeta> {
@@ -566,6 +571,11 @@ fn task_preview_json(t: Option<&TaskItem>, meta: Option<&SyncEntityMeta>) -> ser
             "details": task.details,
             "position": task.position,
             "completed": task.completed,
+            "scheduleDays": task.schedule_days,
+            "scheduleDayOfMonth": task.schedule_day_of_month,
+            "scheduleRecurrence": task.schedule_recurrence,
+            "reminderTime": task.reminder_time,
+            "reminderEnabled": task.reminder_enabled,
             "deleted": false
         }),
         None => serde_json::json!({
@@ -851,11 +861,24 @@ fn analyze_merge(
             (Some(c), Some(p)) => {
                 if tasks_content_equal(c, p) {
                     preview.records_already_matching += 1;
-                } else if c.title == p.title && c.details == p.details && c.completed == p.completed {
+                } else if c.title == p.title
+                    && c.details == p.details
+                    && c.completed == p.completed
+                    && c.schedule_days == p.schedule_days
+                    && c.schedule_day_of_month == p.schedule_day_of_month
+                    && c.schedule_recurrence == p.schedule_recurrence
+                    && c.reminder_time == p.reminder_time
+                    && c.reminder_enabled == p.reminder_enabled
+                {
                     // Only position differs -> safe deterministic order update
                     preview.records_updated += 1;
                 } else {
-                    let kind = if c.completed != p.completed && c.title == p.title && c.details == p.details {
+                    let kind = if c.completed != p.completed
+                        && c.title == p.title
+                        && c.details == p.details
+                        && c.schedule_days == p.schedule_days
+                        && c.schedule_day_of_month == p.schedule_day_of_month
+                    {
                         "task_completion_conflict"
                     } else {
                         "task_edit_conflict"
@@ -1352,7 +1375,15 @@ pub fn resolve_initial_sync_dataset(
                             let v = cm.map(|m| m.version).unwrap_or(1).max(pm.map(|m| m.version).unwrap_or(1));
                             merged_meta.push(live_meta("task", &c.id, v, &computer.device_id, &c.created_at, seq));
                             seq += 1;
-                        } else if c.title == p.title && c.details == p.details && c.completed == p.completed {
+                        } else if c.title == p.title
+                            && c.details == p.details
+                            && c.completed == p.completed
+                            && c.schedule_days == p.schedule_days
+                            && c.schedule_day_of_month == p.schedule_day_of_month
+                            && c.schedule_recurrence == p.schedule_recurrence
+                            && c.reminder_time == p.reminder_time
+                            && c.reminder_enabled == p.reminder_enabled
+                        {
                             updated_count += 1;
                             merged_tasks.push(c.clone());
                             merged_meta.push(live_meta("task", &c.id, next_ver, &computer.device_id, &now, seq));
