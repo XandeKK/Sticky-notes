@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Single-color white silhouette for Android 13+ Material You themed icons -->
+  <path
+    d="M 296 256 H 728 A 40 40 0 0 1 768 296 V 632 L 632 768 H 296 A 40 40 0 0 1 256 728 V 296 A 40 40 0 0 1 296 256 Z
+       M 304 344 V 720 H 604 V 636 A 32 32 0 0 1 636 604 H 720 V 344 H 304 Z"
+    fill="#FFFFFF"
+    fill-rule="evenodd"
+  />
+  <path
+    d="M 382 528 L 456 602 L 628 430"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="48"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

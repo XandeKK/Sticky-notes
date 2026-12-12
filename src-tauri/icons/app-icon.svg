@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Deep warm indigo-slate backdrop so the butter-yellow sticky note pops cleanly on any wallpaper -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1024" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2B3142" />
+      <stop offset="100%" stop-color="#191D28" />
+    </linearGradient>
+
+    <!-- Warm luminous butter-yellow sticky note body -->
+    <linearGradient id="noteBody" x1="210" y1="190" x2="820" y2="840" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF2A8" />
+      <stop offset="100%" stop-color="#F6D55C" />
+    </linearGradient>
+
+    <!-- Rich amber top adhesive header strip -->
+    <linearGradient id="noteHeader" x1="200" y1="184" x2="824" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F4C430" />
+      <stop offset="100%" stop-color="#E5A91C" />
+    </linearGradient>
+
+    <!-- Folded corner highlight -->
+    <linearGradient id="foldGrad" x1="654" y1="670" x2="824" y2="840" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DF9E12" />
+      <stop offset="100%" stop-color="#C9870A" />
+    </linearGradient>
+
+    <!-- Fresh emerald check accent -->
+    <linearGradient id="checkGrad" x1="290" y1="380" x2="410" y2="500" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22A06B" />
+      <stop offset="100%" stop-color="#157A50" />
+    </linearGradient>
+
+    <!-- Soft ambient radial glow behind the sticky note -->
+    <radialGradient id="ambientGlow" cx="512" cy="512" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6D55C" stop-opacity="0.16" />
+      <stop offset="55%" stop-color="#F6D55C" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#F6D55C" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Full-bleed square canvas (Android & desktop masks apply rounded corners / adaptive shapes) -->
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bgGrad)" />
+
+  <!-- Soft radial warm glow behind the sticky note -->
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#ambientGlow)" />
+
+  <!-- Soft ambient drop shadow under the note -->
+  <path
+    d="M 244 210 H 804 A 44 44 0 0 1 848 254 V 690 L 678 860 H 244 A 44 44 0 0 1 200 816 V 254 A 44 44 0 0 1 244 210 Z"
+    fill="#090B12"
+    opacity="0.46"
+  />
+
+  <!-- Main Sticky Note shape with dog-ear folded bottom-right corner -->
+  <path
+    d="M 232 184 H 792 A 44 44 0 0 1 836 228 V 672 L 664 844 H 232 A 44 44 0 0 1 188 800 V 228 A 44 44 0 0 1 232 184 Z"
+    fill="url(#noteBody)"
+  />
+
+  <!-- Top adhesive header strip -->
+  <path
+    d="M 232 184 H 792 A 44 44 0 0 1 836 228 V 302 H 188 V 228 A 44 44 0 0 1 232 184 Z"
+    fill="url(#noteHeader)"
+  />
+
+  <!-- Subtle divider sheen below header strip -->
+  <rect x="188" y="302" width="648" height="8" fill="#D59610" opacity="0.22" />
+
+  <!-- Checklist Row 1: Completed green check circle + crisp dark line -->
+  <circle cx="322" cy="434" r="46" fill="url(#checkGrad)" />
+  <path
+    d="M 300 435 L 316 451 L 347 416"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="18"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <rect x="404" y="415" width="322" height="38" rx="19" fill="#3B3322" opacity="0.88" />
+
+  <!-- Checklist Row 2: Completed green check circle + shorter line -->
+  <circle cx="322" cy="574" r="46" fill="url(#checkGrad)" />
+  <path
+    d="M 300 575 L 316 591 L 347 556"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="18"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <rect x="404" y="555" width="266" height="38" rx="19" fill="#3B3322" opacity="0.72" />
+
+  <!-- Checklist Row 3: Pending unchecked ring + shorter line (clears folded corner) -->
+  <circle cx="322" cy="714" r="40" fill="none" stroke="#8A6C26" stroke-width="14" />
+  <rect x="404" y="695" width="196" height="38" rx="19" fill="#3B3322" opacity="0.45" />
+
+  <!-- Folded bottom-right dog-ear flap -->
+  <path
+    d="M 664 844 V 710 A 38 38 0 0 1 702 672 H 836 L 664 844 Z"
+    fill="url(#foldGrad)"
+  />
+</svg>

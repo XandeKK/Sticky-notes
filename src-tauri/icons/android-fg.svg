@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="noteBodyFg" x1="256" y1="244" x2="768" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF2A8" />
+      <stop offset="100%" stop-color="#F6D55C" />
+    </linearGradient>
+    <linearGradient id="noteHeaderFg" x1="256" y1="244" x2="768" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F4C430" />
+      <stop offset="100%" stop-color="#E5A91C" />
+    </linearGradient>
+    <linearGradient id="foldGradFg" x1="636" y1="646" x2="768" y2="778" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DF9E12" />
+      <stop offset="100%" stop-color="#C9870A" />
+    </linearGradient>
+    <linearGradient id="checkGradFg" x1="320" y1="400" x2="410" y2="490" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22A06B" />
+      <stop offset="100%" stop-color="#157A50" />
+    </linearGradient>
+  </defs>
+
+  <!-- Sized comfortably inside Android's 66/108 adaptive icon safe zone -->
+  <path
+    d="M 294 268 H 742 A 36 36 0 0 1 778 304 V 662 L 642 798 H 294 A 36 36 0 0 1 258 762 V 304 A 36 36 0 0 1 294 268 Z"
+    fill="#0B0D14"
+    opacity="0.38"
+  />
+  <path
+    d="M 284 244 H 732 A 36 36 0 0 1 768 280 V 642 L 630 780 H 284 A 36 36 0 0 1 248 744 V 280 A 36 36 0 0 1 284 244 Z"
+    fill="url(#noteBodyFg)"
+  />
+  <path
+    d="M 284 244 H 732 A 36 36 0 0 1 768 280 V 340 H 248 V 280 A 36 36 0 0 1 284 244 Z"
+    fill="url(#noteHeaderFg)"
+  />
+  <rect x="248" y="340" width="520" height="6" fill="#D59610" opacity="0.22" />
+
+  <circle cx="356" cy="448" r="36" fill="url(#checkGradFg)" />
+  <path
+    d="M 339 449 L 351 461 L 376 434"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="14"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <rect x="422" y="432" width="256" height="32" rx="16" fill="#3B3322" opacity="0.88" />
+
+  <circle cx="356" cy="560" r="36" fill="url(#checkGradFg)" />
+  <path
+    d="M 339 561 L 351 573 L 376 546"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="14"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <rect x="422" y="544" width="212" height="32" rx="16" fill="#3B3322" opacity="0.72" />
+
+  <circle cx="356" cy="672" r="32" fill="none" stroke="#8A6C26" stroke-width="12" />
+  <rect x="422" y="656" width="154" height="32" rx="16" fill="#3B3322" opacity="0.45" />
+
+  <path
+    d="M 630 780 V 674 A 32 32 0 0 1 662 642 H 768 L 630 780 Z"
+    fill="url(#foldGradFg)"
+  />
+</svg>

@@ -22,6 +22,7 @@ import {
   configureAndroidBackground,
   patchMainActivityForBackground,
 } from '../scripts/configure-android-background.mjs';
+import { configureAndroidIcons } from '../scripts/configure-android-icons.mjs';
 import { patchAndroidBuildGradle } from '../scripts/configure-android-signing.mjs';
 
 test('Weekday-specific tasks: Trim nails (Mon) & Waxing (Tue)', () => {
@@ -445,6 +446,69 @@ class MainActivity : TauriActivity() {
         `Expected generated Kotlin file ${file}`
       );
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('configure-android-icons.mjs installs adaptive, round, monochrome, legacy mipmaps, and notification icon idempotently', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssn-android-icons-test-'));
+  try {
+    const androidDir = path.join(tmpDir, 'src-tauri', 'gen', 'android');
+    const mainDir = path.join(androidDir, 'app', 'src', 'main');
+    const resDir = path.join(mainDir, 'res');
+    fs.mkdirSync(path.join(resDir, 'drawable'), { recursive: true });
+    fs.mkdirSync(path.join(resDir, 'drawable-v24'), { recursive: true });
+
+    // Seed stale default Tauri template placeholder drawables & manifest without roundIcon
+    fs.writeFileSync(path.join(resDir, 'drawable', 'ic_launcher_background.xml'), '<vector/>', 'utf8');
+    fs.writeFileSync(path.join(resDir, 'drawable-v24', 'ic_launcher_foreground.xml'), '<vector/>', 'utf8');
+    fs.writeFileSync(
+      path.join(mainDir, 'AndroidManifest.xml'),
+      `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name">
+        <activity android:name=".MainActivity" android:exported="true" />
+    </application>
+</manifest>
+`,
+      'utf8'
+    );
+
+    const first = configureAndroidIcons(androidDir);
+    assert.ok(first.totalAssets >= 24, 'Expected full set of Android mipmap, adaptive, and status-bar icon assets');
+    assert.ok(first.changedFiles.length > 0, 'First icon run should install assets');
+
+    const second = configureAndroidIcons(androidDir);
+    assert.equal(second.changedFiles.length, 0, 'Second icon run must be a strict no-op');
+
+    // Stale default Android robot vectors must be cleaned up
+    assert.equal(fs.existsSync(path.join(resDir, 'drawable', 'ic_launcher_background.xml')), false);
+    assert.equal(fs.existsSync(path.join(resDir, 'drawable-v24', 'ic_launcher_foreground.xml')), false);
+
+    // Adaptive, round, background color, monochrome notification icon, and all densities must exist
+    for (const rel of [
+      'mipmap-anydpi-v26/ic_launcher.xml',
+      'mipmap-anydpi-v26/ic_launcher_round.xml',
+      'values/ic_launcher_background.xml',
+      'drawable/ic_stat_sticky_note.xml',
+      'mipmap-mdpi/ic_launcher.png',
+      'mipmap-hdpi/ic_launcher.png',
+      'mipmap-xhdpi/ic_launcher.png',
+      'mipmap-xxhdpi/ic_launcher.png',
+      'mipmap-xxxhdpi/ic_launcher.png',
+      'mipmap-xxxhdpi/ic_launcher_round.png',
+      'mipmap-xxxhdpi/ic_launcher_foreground.png',
+      'mipmap-xxxhdpi/ic_launcher_monochrome.png',
+    ]) {
+      assert.equal(fs.existsSync(path.join(resDir, rel)), true, `Expected Android icon asset ${rel}`);
+    }
+
+    const manifest = fs.readFileSync(path.join(mainDir, 'AndroidManifest.xml'), 'utf8');
+    assert.match(manifest, /android:icon="@mipmap\/ic_launcher"/);
+    assert.match(manifest, /android:roundIcon="@mipmap\/ic_launcher_round"/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

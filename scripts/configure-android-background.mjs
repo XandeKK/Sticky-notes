@@ -239,8 +239,11 @@ object ReminderNotifier {
             val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
             val contentIntent = PendingIntent.getActivity(appContext, 0, launchIntent, pendingFlags)
-            // Always use a monochrome Android system drawable rather than adaptive launcher mipmaps.
-            val iconRes = android.R.drawable.ic_popup_reminder
+            // Prefer our crisp monochrome sticky-note status icon; fall back to standard system drawable.
+            val iconRes = appContext.resources
+                .getIdentifier("ic_stat_sticky_note", "drawable", appContext.packageName)
+                .takeIf { it != 0 }
+                ?: android.R.drawable.ic_popup_reminder
             val nm = NotificationManagerCompat.from(appContext)
 
             if (reminders.length() <= 3) {
