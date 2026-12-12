@@ -364,9 +364,63 @@ class MainActivity : TauriActivity() {
     assert.equal((manifest.match(/BootReceiver/g) || []).length, 1);
 
     assert.match(mainActivity, /enableEdgeToEdge\(\)/);
-    assert.match(mainActivity, /ReminderNotifier\.ensureChannel\(this\)/);
-    assert.match(mainActivity, /BackgroundSyncWorker\.schedulePeriodic\(this\)/);
+    assert.match(mainActivity, /ReminderNotifier\.ensureChannel\(applicationContext\)/);
+    assert.match(mainActivity, /Handler\(Looper\.getMainLooper\(\)\)\.post\s*\{/);
+    assert.match(mainActivity, /BackgroundSyncWorker\.schedulePeriodic\(applicationContext\)/);
+    assert.match(mainActivity, /catch\s*\(err:\s*Throwable\)/);
     assert.match(mainActivity, /POST_NOTIFICATIONS/);
+
+    // Verify AGP 9 R8 / ProGuard keep rules file is generated and protects WorkManager, Room,
+    // tauri-plugin-notification, and native JNI entrypoints from release stripping/obfuscation.
+    const proguardPath = path.join(appDir, 'proguard-background-sync.pro');
+    assert.equal(fs.existsSync(proguardPath), true, 'Expected app/proguard-background-sync.pro');
+    const proguard = fs.readFileSync(proguardPath, 'utf8');
+    assert.match(proguard, /-keep class io\.smartstickynotes\.linux\.\*\* \{ \*; \}/);
+    assert.match(proguard, /native <methods>;/);
+    assert.match(proguard, /-keep class androidx\.work\.impl\.WorkDatabase_Impl/);
+    assert.match(proguard, /-keep class \* extends androidx\.room\.RoomDatabase/);
+    assert.match(proguard, /-keep class \* extends androidx\.work\.ListenableWorker/);
+    assert.match(proguard, /-keep class app\.tauri\.notification\.\*\* \{ \*; \}/);
+
+    // Verify ReminderNotifier avoids adaptive launcher mipmaps and guards against runtime exceptions
+    const notifierSrc = fs.readFileSync(path.join(kotlinPkgDir, 'ReminderNotifier.kt'), 'utf8');
+    assert.match(notifierSrc, /android\.R\.drawable\.ic_popup_reminder/);
+    assert.doesNotMatch(notifierSrc, /applicationInfo\.icon/);
+    assert.match(notifierSrc, /catch\s*\(err:\s*Throwable\)/);
+
+    // Verify upgrading a legacy unguarded MainActivity patch cleanly migrates to guarded/deferred init
+    const legacyMainActivity = `package io.smartstickynotes.linux
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.enableEdgeToEdge
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+
+class MainActivity : TauriActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    enableEdgeToEdge()
+    super.onCreate(savedInstanceState)
+        // >>> SMART-STICKY-NOTES BACKGROUND INIT START
+        ReminderNotifier.ensureChannel(this)
+        BackgroundSyncWorker.schedulePeriodic(this)
+        // <<< SMART-STICKY-NOTES BACKGROUND INIT END
+  }
+}
+`;
+    const upgradedMainActivity = patchMainActivityForBackground(legacyMainActivity);
+    assert.match(upgradedMainActivity, /^import android\.os\.Handler$/m);
+    assert.match(upgradedMainActivity, /^import android\.os\.Looper$/m);
+    assert.match(upgradedMainActivity, /^import android\.util\.Log$/m);
+    assert.equal((upgradedMainActivity.match(/import android\.os\.Bundle/g) || []).length, 1);
+    assert.match(upgradedMainActivity, /Handler\(Looper\.getMainLooper\(\)\)\.post/);
+    assert.equal(
+      patchMainActivityForBackground(upgradedMainActivity),
+      upgradedMainActivity,
+      'Upgraded MainActivity patching must be idempotent'
+    );
 
     // Also verify empty MainActivity template patching works idempotently
     const emptyActivityPatched = patchMainActivityForBackground(

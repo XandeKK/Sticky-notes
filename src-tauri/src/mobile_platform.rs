@@ -51,18 +51,25 @@ pub extern "system" fn Java_io_smartstickynotes_linux_BackgroundSyncBridge_nativ
         }
     };
 
-    let json_result = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => match rt.block_on(crate::sync_transport::run_headless_background_sync_and_reminders(
-            std::path::PathBuf::from(db_path),
-        )) {
-            Ok(outcome) => serde_json::to_string(&outcome)
-                .unwrap_or_else(|e| fallback_json(format!("Serialization error: {}", e))),
-            Err(e) => fallback_json(e),
-        },
-        Err(e) => fallback_json(format!("Failed to initialize background runtime: {}", e)),
+    let json_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => match rt.block_on(
+                crate::sync_transport::run_headless_background_sync_and_reminders(
+                    std::path::PathBuf::from(db_path),
+                ),
+            ) {
+                Ok(outcome) => serde_json::to_string(&outcome)
+                    .unwrap_or_else(|e| fallback_json(format!("Serialization error: {}", e))),
+                Err(e) => fallback_json(e),
+            },
+            Err(e) => fallback_json(format!("Failed to initialize background runtime: {}", e)),
+        }
+    })) {
+        Ok(res) => res,
+        Err(_) => fallback_json("Background sync worker recovered from an unexpected error".to_string()),
     };
 
     env.new_string(json_result)

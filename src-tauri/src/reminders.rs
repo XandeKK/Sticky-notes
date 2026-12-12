@@ -207,7 +207,10 @@ pub fn check_and_dispatch_reminders(
 /// `collect_and_mark_due_reminders` automatically in the background!
 pub fn start_reminder_scheduler_loop(app: AppHandle, db: Arc<Mutex<Database>>) {
     tauri::async_runtime::spawn(async move {
-        // Brief startup delay so desktop windows/tray/Android notification channel initialize first
+        // Brief startup delay so desktop windows/tray/Android WebView & notification channel initialize first
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         tokio::time::sleep(Duration::from_secs(4)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {

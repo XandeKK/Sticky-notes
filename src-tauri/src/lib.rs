@@ -1090,11 +1090,9 @@ pub fn run() {
             let app_data_dir = app
                 .path()
                 .app_local_data_dir()
-                .expect("failed to resolve private mobile app data directory");
+                .or_else(|_| app.path().app_data_dir())?;
             let db_path = app_data_dir.join("notes.db");
-            let database = Arc::new(Mutex::new(
-                Database::open_at_path(db_path).expect("failed to open mobile SQLite database"),
-            ));
+            let database = Arc::new(Mutex::new(Database::open_at_path(db_path)?));
             let sync_manager = SyncManager::new(Arc::clone(&database), handle);
             app.manage(AppState {
                 db: Arc::clone(&database),

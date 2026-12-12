@@ -56,6 +56,71 @@ const REQUIRED_PERMISSIONS = [
   'android.permission.WAKE_LOCK',
 ];
 
+export const PROGUARD_BACKGROUND_SYNC_RULES = `# Smart Sticky Notes — Android Release R8 / ProGuard Keep Rules
+# Automatically picked up by Tauri 2's app/build.gradle.kts (include("**/*.pro")).
+
+# 1. Preserve Smart Sticky Notes native Android entrypoints, JNI bridge, WorkManager worker,
+#    boot receiver, and notification helper under AGP 9 R8 strict full mode.
+-keep class ${PACKAGE_NAME}.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+
+# 2. Preserve AndroidX WorkManager + Room WorkDatabase_Impl reflection constructors
+#    (prevents AGP 9 / R8 full-mode startup crash in androidx.startup.InitializationProvider).
+-keep class androidx.work.impl.WorkDatabase_Impl {
+    <init>();
+}
+-keep class * extends androidx.room.RoomDatabase {
+    *;
+}
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+    *;
+}
+-keep class * extends androidx.work.Worker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+    *;
+}
+-keep class * extends androidx.work.CoroutineWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+    *;
+}
+-keep class * extends androidx.work.InputMerger {
+    <init>(...);
+    *;
+}
+-keep class * extends androidx.startup.Initializer {
+    <init>(...);
+    *;
+}
+-keep class androidx.work.** { *; }
+-keep class androidx.startup.** { *; }
+
+# 3. Preserve Tauri 2 runtime and Android plugins (including tauri-plugin-notification
+#    reflection classes, Jackson/Kotlinx deserializers, and WebView JS bridges).
+-keep class app.tauri.** { *; }
+-keep class app.tauri.notification.** { *; }
+-keep class tauri.plugin.** { *; }
+-keep class * extends com.fasterxml.jackson.databind.JsonDeserializer {
+    <init>(...);
+    *;
+}
+-keep class * extends com.fasterxml.jackson.databind.JsonSerializer {
+    <init>(...);
+    *;
+}
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+# 4. Preserve reflection metadata, Parcelables, and readable stack traces for diagnostics.
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-keep class * implements android.os.Parcelable {
+    public static final android.os.Parcelable$Creator *;
+}
+`;
+
 export const KOTLIN_SOURCES = {
   'BackgroundSyncBridge.kt': `package ${PACKAGE_NAME}
 
@@ -99,88 +164,129 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 
 object ReminderNotifier {
+    private const val TAG = "SmartStickyNotifier"
     const val CHANNEL_ID = "smart_sticky_reminders"
     private const val CHANNEL_NAME = "Scheduled Tasks & Reminders"
     private const val CHANNEL_DESC = "Notifications for scheduled daily, weekday, and monthly checklist tasks"
 
     fun ensureChannel(context: Context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                ?: return
-            val existing = manager.getNotificationChannel(CHANNEL_ID)
-            if (existing == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    CHANNEL_NAME,
-                    NotificationManager.IMPORTANCE_HIGH
-                ).apply {
-                    description = CHANNEL_DESC
-                    enableVibration(true)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val appContext = context.applicationContext ?: context
+                val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return
+                val existing = manager.getNotificationChannel(CHANNEL_ID)
+                if (existing == null) {
+                    val channel = NotificationChannel(
+                        CHANNEL_ID,
+                        CHANNEL_NAME,
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = CHANNEL_DESC
+                        enableVibration(true)
+                    }
+                    manager.createNotificationChannel(channel)
                 }
-                manager.createNotificationChannel(channel)
             }
+        } catch (err: Throwable) {
+            Log.w(TAG, "Failed to create notification channel", err)
         }
     }
 
     fun hasNotificationPermission(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            true
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        } catch (err: Throwable) {
+            Log.w(TAG, "Failed to check notification permission", err)
+            false
         }
     }
 
     fun dispatchFromOutcomeJson(context: Context, outcomeJson: String) {
-        ensureChannel(context)
-        if (!hasNotificationPermission(context)) {
-            return
-        }
+        try {
+            val appContext = context.applicationContext ?: context
+            ensureChannel(appContext)
+            if (!hasNotificationPermission(appContext)) {
+                return
+            }
 
-        val root = try {
-            JSONObject(outcomeJson)
-        } catch (_: Exception) {
-            return
-        }
+            val root = try {
+                JSONObject(outcomeJson)
+            } catch (_: Exception) {
+                return
+            }
 
-        val reminders = root.optJSONArray("reminders") ?: return
-        if (reminders.length() == 0) return
+            val reminders = root.optJSONArray("reminders") ?: return
+            if (reminders.length() == 0) return
 
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-        val contentIntent = PendingIntent.getActivity(context, 0, launchIntent, pendingFlags)
-        val iconRes = context.applicationInfo.icon.takeIf { it != 0 }
-            ?: android.R.drawable.ic_popup_reminder
-        val nm = NotificationManagerCompat.from(context)
+            val launchIntent = Intent(appContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+            val contentIntent = PendingIntent.getActivity(appContext, 0, launchIntent, pendingFlags)
+            // Always use a monochrome Android system drawable rather than adaptive launcher mipmaps.
+            val iconRes = android.R.drawable.ic_popup_reminder
+            val nm = NotificationManagerCompat.from(appContext)
 
-        if (reminders.length() <= 3) {
-            for (i in 0 until reminders.length()) {
-                val item = reminders.optJSONObject(i) ?: continue
-                val noteTitle = item.optString("noteTitle", "Checklist")
-                val taskTitle = item.optString("taskTitle", "Scheduled task")
-                val scheduleLabel = item.optString("scheduleLabel", "Scheduled")
-                val reminderTime = item.optString("reminderTime", "")
-                val occurrenceKey = item.optString("occurrenceKey", "rem-$i")
-                val body = if (reminderTime.isNotEmpty()) {
-                    "$taskTitle ($scheduleLabel · $reminderTime)"
-                } else {
-                    "$taskTitle ($scheduleLabel)"
+            if (reminders.length() <= 3) {
+                for (i in 0 until reminders.length()) {
+                    val item = reminders.optJSONObject(i) ?: continue
+                    val noteTitle = item.optString("noteTitle", "Checklist")
+                    val taskTitle = item.optString("taskTitle", "Scheduled task")
+                    val scheduleLabel = item.optString("scheduleLabel", "Scheduled")
+                    val reminderTime = item.optString("reminderTime", "")
+                    val occurrenceKey = item.optString("occurrenceKey", "rem-$i")
+                    val body = if (reminderTime.isNotEmpty()) {
+                        "$taskTitle ($scheduleLabel · $reminderTime)"
+                    } else {
+                        "$taskTitle ($scheduleLabel)"
+                    }
+
+                    val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+                        .setSmallIcon(iconRes)
+                        .setContentTitle("Smart Sticky Notes · $noteTitle")
+                        .setContentText(body)
+                        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                        .setPriority(NotificationCompat.PRIORITY_HIGH)
+                        .setAutoCancel(true)
+                        .setContentIntent(contentIntent)
+                        .build()
+
+                    try {
+                        nm.notify(occurrenceKey.hashCode(), notification)
+                    } catch (err: Throwable) {
+                        Log.w(TAG, "Failed to post scheduled task notification", err)
+                    }
                 }
+            } else {
+                val preview = mutableListOf<String>()
+                for (i in 0 until minOf(3, reminders.length())) {
+                    val item = reminders.optJSONObject(i) ?: continue
+                    val taskTitle = item.optString("taskTitle", "")
+                    if (taskTitle.isNotEmpty()) preview.add(taskTitle)
+                }
+                val remaining = reminders.length() - preview.size
+                val suffix = if (remaining == 1) "" else "s"
+                val body = "\${preview.joinToString(", ")} + $remaining more scheduled task$suffix"
 
-                val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
                     .setSmallIcon(iconRes)
-                    .setContentTitle("Smart Sticky Notes · $noteTitle")
+                    .setContentTitle("Smart Sticky Notes (\${reminders.length()} tasks due today)")
                     .setContentText(body)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -189,37 +295,13 @@ object ReminderNotifier {
                     .build()
 
                 try {
-                    nm.notify(occurrenceKey.hashCode(), notification)
-                } catch (_: SecurityException) {
-                    // User revoked notification permission
+                    nm.notify("smart-sticky-summary".hashCode(), notification)
+                } catch (err: Throwable) {
+                    Log.w(TAG, "Failed to post scheduled task summary notification", err)
                 }
             }
-        } else {
-            val preview = mutableListOf<String>()
-            for (i in 0 until minOf(3, reminders.length())) {
-                val item = reminders.optJSONObject(i) ?: continue
-                val taskTitle = item.optString("taskTitle", "")
-                if (taskTitle.isNotEmpty()) preview.add(taskTitle)
-            }
-            val remaining = reminders.length() - preview.size
-            val suffix = if (remaining == 1) "" else "s"
-            val body = "\${preview.joinToString(", ")} + $remaining more scheduled task$suffix"
-
-            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(iconRes)
-                .setContentTitle("Smart Sticky Notes (\${reminders.length()} tasks due today)")
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setAutoCancel(true)
-                .setContentIntent(contentIntent)
-                .build()
-
-            try {
-                nm.notify("smart-sticky-summary".hashCode(), notification)
-            } catch (_: SecurityException) {
-                // User revoked notification permission
-            }
+        } catch (err: Throwable) {
+            Log.w(TAG, "Failed to dispatch reminder notifications", err)
         }
     }
 }
@@ -261,7 +343,7 @@ class BackgroundSyncWorker(
             ReminderNotifier.dispatchFromOutcomeJson(applicationContext, outcomeJson)
             Result.success()
         } catch (err: Throwable) {
-            Log.w(TAG, "Background sync/reminder worker encountered error: \${err.message}")
+            Log.w(TAG, "Background sync/reminder worker encountered error: \${err.message}", err)
             Result.retry()
         }
     }
@@ -272,24 +354,34 @@ class BackgroundSyncWorker(
         private const val IMMEDIATE_WORK_NAME = "smart_sticky_notes_immediate_bg_sync"
 
         fun schedulePeriodic(context: Context) {
-            val request = PeriodicWorkRequestBuilder<BackgroundSyncWorker>(
-                15,
-                TimeUnit.MINUTES
-            ).build()
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                PERIODIC_WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
-                request
-            )
+            try {
+                val appContext = context.applicationContext ?: context
+                val request = PeriodicWorkRequestBuilder<BackgroundSyncWorker>(
+                    15,
+                    TimeUnit.MINUTES
+                ).build()
+                WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
+                    PERIODIC_WORK_NAME,
+                    ExistingPeriodicWorkPolicy.KEEP,
+                    request
+                )
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to schedule periodic background sync worker", err)
+            }
         }
 
         fun enqueueImmediate(context: Context) {
-            val request = OneTimeWorkRequestBuilder<BackgroundSyncWorker>().build()
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                IMMEDIATE_WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
-                request
-            )
+            try {
+                val appContext = context.applicationContext ?: context
+                val request = OneTimeWorkRequestBuilder<BackgroundSyncWorker>().build()
+                WorkManager.getInstance(appContext).enqueueUniqueWork(
+                    IMMEDIATE_WORK_NAME,
+                    ExistingWorkPolicy.REPLACE,
+                    request
+                )
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to enqueue immediate background sync worker", err)
+            }
         }
     }
 }
@@ -300,6 +392,7 @@ class BackgroundSyncWorker(
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 
 /**
  * Restores periodic background sync and scheduled reminder delivery automatically after
@@ -309,9 +402,14 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            ReminderNotifier.ensureChannel(context)
-            BackgroundSyncWorker.schedulePeriodic(context)
-            BackgroundSyncWorker.enqueueImmediate(context)
+            try {
+                val appContext = context.applicationContext ?: context
+                ReminderNotifier.ensureChannel(appContext)
+                BackgroundSyncWorker.schedulePeriodic(appContext)
+                BackgroundSyncWorker.enqueueImmediate(appContext)
+            } catch (err: Throwable) {
+                Log.w("SmartStickyBoot", "Failed to restore background worker after boot/update", err)
+            }
         }
     }
 }
@@ -394,8 +492,9 @@ export function patchAndroidManifestForBackground(manifestContent) {
 }
 
 /**
- * Idempotently patches `MainActivity.kt` so onCreate initializes the notification channel,
- * requests Android 13+ notification permission, and enqueues the periodic WorkManager worker.
+ * Idempotently patches `MainActivity.kt` so onCreate defensively initializes the notification
+ * channel, requests Android 13+ notification permission, and defers periodic WorkManager
+ * scheduling off the critical onCreate path so startup can never crash.
  */
 export function patchMainActivityForBackground(activityContent) {
   const requiredImports = [
@@ -403,6 +502,9 @@ export function patchMainActivityForBackground(activityContent) {
     'import android.content.pm.PackageManager',
     'import android.os.Build',
     'import android.os.Bundle',
+    'import android.os.Handler',
+    'import android.os.Looper',
+    'import android.util.Log',
     'import androidx.core.app.ActivityCompat',
     'import androidx.core.content.ContextCompat',
   ];
@@ -424,17 +526,31 @@ export function patchMainActivityForBackground(activityContent) {
   }
 
   const initSnippet = `${MAIN_ACTIVITY_START}
-        ReminderNotifier.ensureChannel(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                1001
-            )
+        try {
+            ReminderNotifier.ensureChannel(applicationContext)
+        } catch (err: Throwable) {
+            Log.w("MainActivity", "Failed to initialize reminder notification channel", err)
         }
-        BackgroundSyncWorker.schedulePeriodic(this)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1001
+                )
+            }
+        } catch (err: Throwable) {
+            Log.w("MainActivity", "Failed to request notification permission", err)
+        }
+        Handler(Looper.getMainLooper()).post {
+            try {
+                BackgroundSyncWorker.schedulePeriodic(applicationContext)
+            } catch (err: Throwable) {
+                Log.w("MainActivity", "Failed to schedule periodic background sync worker", err)
+            }
+        }
         ${MAIN_ACTIVITY_END}`;
 
   // If already patched, refresh the snippet in place
@@ -470,12 +586,14 @@ export function patchMainActivityForBackground(activityContent) {
 }
 
 /**
- * Applies all Android background sync & notification patches to `androidDir`.
+ * Applies all Android background sync, notification, and R8/ProGuard keep-rule patches to `androidDir`.
  */
 export function configureAndroidBackground(androidDir) {
-  const gradleFile = path.join(androidDir, 'app', 'build.gradle.kts');
-  const manifestFile = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
-  const javaDir = path.join(androidDir, 'app', 'src', 'main', 'java', PACKAGE_REL_DIR);
+  const appDir = path.join(androidDir, 'app');
+  const gradleFile = path.join(appDir, 'build.gradle.kts');
+  const proguardFile = path.join(appDir, 'proguard-background-sync.pro');
+  const manifestFile = path.join(appDir, 'src', 'main', 'AndroidManifest.xml');
+  const javaDir = path.join(appDir, 'src', 'main', 'java', PACKAGE_REL_DIR);
   const mainActivityFile = path.join(javaDir, 'MainActivity.kt');
 
   if (!fs.existsSync(gradleFile)) {
@@ -491,6 +609,12 @@ export function configureAndroidBackground(androidDir) {
   if (nextGradle !== origGradle) {
     fs.writeFileSync(gradleFile, nextGradle, 'utf8');
     changedFiles.push(gradleFile);
+  }
+
+  const existingProguard = fs.existsSync(proguardFile) ? fs.readFileSync(proguardFile, 'utf8') : null;
+  if (existingProguard !== PROGUARD_BACKGROUND_SYNC_RULES) {
+    fs.writeFileSync(proguardFile, PROGUARD_BACKGROUND_SYNC_RULES, 'utf8');
+    changedFiles.push(proguardFile);
   }
 
   if (fs.existsSync(manifestFile)) {
